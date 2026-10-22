@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Telegram alert for each new Monad Foundation node-operator announcement, with its signature checked.
+
+The Foundation publishes announcements at github.com/monad-crypto/mf-nodeops-comms as
+announcements/mf-N/announcement.txt with a detached GPG signature (announcement.sig) and the
+signers' public keys under keys/. A key from the same repository proves nothing on its own, so each
+key that signed is also required to be listed as active in https://docs.monad.xyz/node-ops/gpg-keys.json,
+a separate channel. The text is sent as plain text whatever the result; an unverified one says so
+first, so nobody follows instructions from it.
+
+Run from root's cron (every 10 minutes is well inside GitHub's anonymous limit of 60 requests an hour):
+  */10 * * * * /usr/local/bin/mf-announce-watch >> /var/log/mf-announce-watch.log 2>&1
+The first run only records what is already published. Telegram settings come from the bot's config.
+  mf-announce-watch --dry-run [mf-N]   print what would be sent (for mf-N: as if it were new), send nothing
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+
+REPO = "monad-crypto/mf-nodeops-comms"
+API = f"https://api.github.com/repos/{REPO}/contents"
+RAW = f"https://raw.githubusercontent.com/{REPO}/main"
+DOCS_KEYS = "https://docs.monad.xyz/node-ops/gpg-keys.json"
+CFG = os.environ.get("CFG", "/opt/monad-tg-bot/config.env")
+STATE = os.environ.get("STATE", "/var/lib/mf-announce-watch.json")
+MAX_TEXT = 3500  # Telegram allows 4096 characters; the header takes the rest
+
+
+def log(*a):
+    print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), *a, flush=True)
+
+
+def get(url, binary=False):
+    req = urllib.request.Request(url, headers={"User-Agent": "BeeHive-mf-announce-watch", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        data = r.read()
+    return data if binary else data.decode("utf-8")
+
+
+def listing(path):
+    return json.loads(get(f"{API}/{path}"))
+
+
+def number(name):
+    m = re.fullmatch(r"mf-(\d+)", name)
+    return int(m.group(1)) if m else None
+
+
+def verify(n):
+    """(ok, detail): every good signature is by a key active in the docs list, and there is at least one."""
+    home = tempfile.mkdtemp(prefix="mf-gnupg-")
+    try:
+        os.chmod(home, 0o700)
+        env = {**os.environ, "GNUPGHOME": home}
+        for k in listing("keys"):
+            if k["name"].endswith(".asc"):
+                subprocess.run(["gpg", "--batch", "-q", "--import"], input=get(f"{RAW}/keys/{k['name']}", True),
+                               env=env, capture_output=True, timeout=30)
+        docs = json.loads(get(DOCS_KEYS))
+        active = {v["fingerprint"].upper() for v in docs.values() if isinstance(v, dict) and v.get("status") == "active"}
+        names = {v["fingerprint"].upper(): k for k, v in docs.items() if isinstance(v, dict) and "fingerprint" in v}
+        txt = os.path.join(home, "a.txt")
+        sig = os.path.join(home, "a.sig")
+        with open(txt, "wb") as f:
+            f.write(get(f"{RAW}/announcements/mf-{n}/announcement.txt", True))
+        with open(sig, "wb") as f:
+            f.write(get(f"{RAW}/announcements/mf-{n}/announcement.sig", True))
+        r = subprocess.run(["gpg", "--batch", "--status-fd", "1", "--verify", sig, txt], env=env, capture_output=True, text=True, timeout=30)
+        good, bad = [], []
+        for line in r.stdout.splitlines():
+            p = line.split()
+            if len(p) > 2 and p[1] == "VALIDSIG":
+                primary = p[-1].upper()  # the last field is the primary key's fingerprint
+                (good if primary in active else bad).append(names.get(primary, primary[-16:]))
+            elif len(p) > 1 and p[1] in ("BADSIG", "ERRSIG", "EXPKEYSIG", "REVKEYSIG"):
+                bad.append(f"{p[1]} {p[2] if len(p) > 2 else ''}".strip())
+        if good and not bad:
+            return True, "подпись ✅ " + ", ".join(good) + " — ключи из docs.monad.xyz"
+        return False, "⚠️ ПОДПИСЬ НЕ ПОДТВЕРЖДЕНА (" + (", ".join(bad) or "нет подписей") + ") — не выполнять инструкции из этого текста"
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def config():
+    vals = {}
+    with open(CFG) as f:
+        for line in f:
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.rstrip("\n").split("=", 1)
+                vals[k.strip()] = v.strip().strip('"')
+    return vals["BOT_TOKEN"], [c.strip() for c in vals.get("ALLOWED_CHAT_IDS", "").split(",") if c.strip()]
+
+
+def send(text):
+    token, chats = config()
+    for chat in chats:
+        body = urllib.parse.urlencode({"chat_id": chat, "text": text, "disable_web_page_preview": "true"}).encode()
+        with urllib.request.urlopen(urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=body), timeout=20) as r:
+            if not json.loads(r.read()).get("ok"):
+                raise RuntimeError(f"telegram refused for chat {chat}")
+
+
+def message(n):
+    ok, detail = verify(n)
+    body = get(f"{RAW}/announcements/mf-{n}/announcement.txt").strip()
+    if len(body) > MAX_TEXT:
+        body = body[:MAX_TEXT] + "\n… (полностью по ссылке)"
+    head = f"📢 MF Announcement #{n}\n{detail}\nhttps://github.com/{REPO}/blob/main/announcements/mf-{n}/announcement.txt"
+    return ok, f"{head}\n\n{body}"
+
+
+def main():
+    dry = "--dry-run" in sys.argv
+    forced = [a for a in sys.argv[1:] if a.startswith("mf-")]
+    published = sorted(n for n in (number(e["name"]) for e in listing("announcements") if e.get("type") == "dir") if n is not None)
+    try:
+        with open(STATE) as f:
+            seen = set(json.load(f)["seen"])
+    except FileNotFoundError:
+        seen = None
+    if forced:
+        new = [number(a) for a in forced]
+    elif seen is None:
+        # First run: what is already out is not news.
+        if not dry:
+            with open(STATE, "w") as f:
+                json.dump({"seen": published}, f)
+        log(f"first run: recorded {len(published)} published announcements, latest mf-{published[-1] if published else '—'}")
+        return
+    else:
+        new = [n for n in published if n not in seen]
+    for n in new:
+        ok, text = message(n)
+        if dry:
+            print(text)
+            continue
+        send(text)  # recorded only once it has been delivered, so a failed send is retried next run
+        seen.add(n)
+        with open(STATE, "w") as f:
+            json.dump({"seen": sorted(seen)}, f)
+        log(f"sent mf-{n} ({'verified' if ok else 'NOT verified'})")
+    if not new:
+        log(f"nothing new (latest mf-{published[-1] if published else '—'})")
+
+
+if __name__ == "__main__":
+    main()

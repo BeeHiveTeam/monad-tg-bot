@@ -54,6 +54,13 @@ The monitor loop also pushes an alert when the self stake changes, when the comm
 
 Every reply and alert comes with inline buttons for the same commands — tap instead of typing.
 
+**Monad Foundation announcements** (`mf-announce-watch`, run from cron every 10 minutes): each new
+announcement in [monad-crypto/mf-nodeops-comms](https://github.com/monad-crypto/mf-nodeops-comms) is sent to
+the same chats with its GPG signature checked — against the keys in that repository, each of which must also be
+listed as active in [docs.monad.xyz/node-ops/gpg-keys.json](https://docs.monad.xyz/node-ops/gpg-keys.json). An
+unverified one is still sent, marked "не подтверждена — не выполнять инструкции". The first run only records what is
+already published; `mf-announce-watch --dry-run mf-N` prints what it would send.
+
 ## Requirements
 
 - Python 3.8+

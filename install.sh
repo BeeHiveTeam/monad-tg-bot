@@ -89,10 +89,11 @@ say "Install directory: ${B}${DEST}${N}"
 
 # ── fetch ────────────────────────────────────────────────────────────────────
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
-for f in bot.py config.env.example monad-tg-bot.service monad-stall-watchdog; do
+for f in bot.py config.env.example monad-tg-bot.service monad-stall-watchdog mf-announce-watch; do
   curl -fsSL "$REPO_RAW/$f" -o "$TMP/$f" || die "Could not download $f"
 done
 python3 -m py_compile "$TMP/bot.py" || die "Downloaded bot.py does not compile — not installing it."
+python3 -m py_compile "$TMP/mf-announce-watch" || die "Downloaded mf-announce-watch does not compile — not installing it."
 ok "Downloaded and verified bot.py"
 
 $SUDO mkdir -p "$DEST"
@@ -100,6 +101,8 @@ $SUDO cp "$TMP/bot.py" "$DEST/bot.py"
 $SUDO cp "$TMP/config.env.example" "$DEST/config.env.example"
 $SUDO cp "$TMP/monad-stall-watchdog" "$DEST/monad-stall-watchdog"
 $SUDO chmod +x "$DEST/monad-stall-watchdog"
+$SUDO cp "$TMP/mf-announce-watch" "$DEST/mf-announce-watch"
+$SUDO chmod +x "$DEST/mf-announce-watch"
 
 # ── config ───────────────────────────────────────────────────────────────────
 CFG="$DEST/config.env"
@@ -241,6 +244,8 @@ fi
 say ""
 say "Optional: ${B}$DEST/monad-stall-watchdog${N} restarts monad-bft if blocks stop advancing."
 say "Add it to root's crontab if you want that safety net."
+say "Optional: ${B}$DEST/mf-announce-watch${N} sends each new Monad Foundation announcement, signature checked:"
+say "  ${B}*/10 * * * * CFG=$DEST/config.env $DEST/mf-announce-watch >> /var/log/mf-announce-watch.log 2>&1${N}  (root's crontab)"
 say ""
 ok "Done. Send the bot ${B}/status${N} to check it answers."
 say ""
