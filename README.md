@@ -58,8 +58,13 @@ Every reply and alert comes with inline buttons for the same commands — tap in
 announcement in [monad-crypto/mf-nodeops-comms](https://github.com/monad-crypto/mf-nodeops-comms) is sent to
 the same chats with its GPG signature checked — against the keys in that repository, each of which must also be
 listed as active in [docs.monad.xyz/node-ops/gpg-keys.json](https://docs.monad.xyz/node-ops/gpg-keys.json). An
-unverified one is still sent, marked "не подтверждена — не выполнять инструкции". The first run only records what is
-already published; `mf-announce-watch --dry-run mf-N` prints what it would send.
+unverified one is still sent, marked "не подтверждена — не выполнять инструкции": without a signature, signed
+by a key not active there, or signed text naming another number (an old announcement put under a new one). The
+text sent is the very bytes checked. One announcement that cannot be fetched, or one chat that refuses, does not
+hold back the others, and a chat that already has it is not sent it again. The first run only records what is
+already published; `mf-announce-watch --dry-run mf-N` prints what it would send. Run it (and
+`monad-stall-watchdog`) from root's crontab as a root-owned copy in `/usr/local/bin`, as `install.sh` shows: not
+from the bot's directory, which belongs to the bot's user.
 
 ## Requirements
 

@@ -8,7 +8,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Python compiles
-        run: python3 -m py_compile $(git ls-files '*.py')
+        run: python3 -m py_compile $(git ls-files '*.py') mf-announce-watch
+      - name: mf-announce-watch tests (offline)
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v test_mf_announce_watch
       - name: Scripts parse and pass shellcheck (errors)
         run: |
           files=$(git ls-files | while read -r f; do if head -1 "$f" | grep -qE '^#!.*(bash|sh)'; then echo "$f"; fi; done)

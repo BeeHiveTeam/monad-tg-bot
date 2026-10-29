@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -53,8 +54,10 @@ def number(name):
     return int(m.group(1)) if m else None
 
 
-def verify(n):
-    """(ok, detail): every good signature is by a key active in the docs list, and there is at least one."""
+def verify(n, text):
+    """(ok, detail) for the bytes `text`, the ones that will be sent: every good signature is by a
+    key active in the docs list, there is at least one, and the signed text names this number.
+    Fetching the text again to send it let other bytes go out than the ones checked (audit A1)."""
     home = tempfile.mkdtemp(prefix="mf-gnupg-")
     try:
         os.chmod(home, 0o700)
@@ -69,9 +72,15 @@ def verify(n):
         txt = os.path.join(home, "a.txt")
         sig = os.path.join(home, "a.sig")
         with open(txt, "wb") as f:
-            f.write(get(f"{RAW}/announcements/mf-{n}/announcement.txt", True))
+            f.write(text)
+        try:
+            sigdata = get(f"{RAW}/announcements/mf-{n}/announcement.sig", True)
+        except urllib.error.HTTPError as e:
+            # No signature is an unverified announcement, not an error: it is sent with the
+            # warning, and the ones after it are not held back (audit A2).
+            return False, f"⚠️ ПОДПИСИ НЕТ (HTTP {e.code}) — не выполнять инструкции из этого текста"
         with open(sig, "wb") as f:
-            f.write(get(f"{RAW}/announcements/mf-{n}/announcement.sig", True))
+            f.write(sigdata)
         r = subprocess.run(["gpg", "--batch", "--status-fd", "1", "--verify", sig, txt], env=env, capture_output=True, text=True, timeout=30)
         good, bad = [], []
         for line in r.stdout.splitlines():
@@ -81,6 +90,11 @@ def verify(n):
                 (good if primary in active else bad).append(names.get(primary, primary[-16:]))
             elif len(p) > 1 and p[1] in ("BADSIG", "ERRSIG", "EXPKEYSIG", "REVKEYSIG"):
                 bad.append(f"{p[1]} {p[2] if len(p) > 2 else ''}".strip())
+        # The signature covers the text, not the folder it sits in: an old signed announcement
+        # copied under a new number verified as new (audit A4). The text names its number.
+        first = text.decode("utf-8", "replace").lstrip().split("\n", 1)[0].strip()
+        if good and not bad and first != f"MF Announcement #{n}":
+            return False, f"⚠️ ПОДПИСАННЫЙ ТЕКСТ ОТ ДРУГОГО АНОНСА («{first[:40]}», а папка mf-{n}) — не выполнять инструкции из этого текста"
         if good and not bad:
             return True, "подпись ✅ " + ", ".join(good) + " — ключи из docs.monad.xyz"
         return False, "⚠️ ПОДПИСЬ НЕ ПОДТВЕРЖДЕНА (" + (", ".join(bad) or "нет подписей") + ") — не выполнять инструкции из этого текста"
@@ -98,18 +112,32 @@ def config():
     return vals["BOT_TOKEN"], [c.strip() for c in vals.get("ALLOWED_CHAT_IDS", "").split(",") if c.strip()]
 
 
-def send(text):
+def send(text, done):
+    """Sends to each chat not in `done` and returns the chats it reached. One chat that fails is
+    retried next run on its own: an exception after the first chats resent them all every 10
+    minutes and held back every later announcement (audit A3)."""
     token, chats = config()
+    reached = []
     for chat in chats:
+        if chat in done:
+            continue
         body = urllib.parse.urlencode({"chat_id": chat, "text": text, "disable_web_page_preview": "true"}).encode()
-        with urllib.request.urlopen(urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=body), timeout=20) as r:
-            if not json.loads(r.read()).get("ok"):
-                raise RuntimeError(f"telegram refused for chat {chat}")
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=body), timeout=20) as r:
+                if json.loads(r.read()).get("ok"):
+                    reached.append(chat)
+                    continue
+            log(f"telegram refused chat {chat}")
+        except Exception as e:  # noqa: BLE001 - one chat must not stop the others
+            log(f"telegram failed for chat {chat}: {getattr(e, 'code', '')} {type(e).__name__}")
+    return reached, [c for c in chats if c not in done and c not in reached]
 
 
 def message(n):
-    ok, detail = verify(n)
-    body = get(f"{RAW}/announcements/mf-{n}/announcement.txt").strip()
+    raw = get(f"{RAW}/announcements/mf-{n}/announcement.txt", True)
+    ok, detail = verify(n, raw)
+    # The very bytes checked; not UTF-8 is shown with replacement marks rather than lost (A2).
+    body = raw.decode("utf-8", "replace").strip()
     if len(body) > MAX_TEXT:
         body = body[:MAX_TEXT] + "\n… (полностью по ссылке)"
     head = f"📢 MF Announcement #{n}\n{detail}\nhttps://github.com/{REPO}/blob/main/announcements/mf-{n}/announcement.txt"
@@ -120,9 +148,12 @@ def main():
     dry = "--dry-run" in sys.argv
     forced = [a for a in sys.argv[1:] if a.startswith("mf-")]
     published = sorted(n for n in (number(e["name"]) for e in listing("announcements") if e.get("type") == "dir") if n is not None)
+    partial = {}
     try:
         with open(STATE) as f:
-            seen = set(json.load(f)["seen"])
+            st = json.load(f)
+        seen = set(st["seen"])
+        partial = st.get("partial", {})  # announcement -> chats it has reached, while some have not
     except FileNotFoundError:
         seen = None
     if forced:
@@ -137,15 +168,27 @@ def main():
     else:
         new = [n for n in published if n not in seen]
     for n in new:
-        ok, text = message(n)
+        # Each announcement on its own: one that cannot be fetched now is retried next run and
+        # does not hold back the ones after it (audit A2).
+        try:
+            ok, text = message(n)
+        except Exception as e:  # noqa: BLE001
+            log(f"mf-{n}: cannot fetch, retried next run: {type(e).__name__} {e}")
+            continue
         if dry:
             print(text)
             continue
-        send(text)  # recorded only once it has been delivered, so a failed send is retried next run
-        seen.add(n)
+        done = partial.get(str(n), [])
+        reached, failed = send(text, done)
+        done = done + reached
+        if failed:
+            partial[str(n)] = done  # the others are not sent it again
+        else:
+            seen.add(n)
+            partial.pop(str(n), None)
         with open(STATE, "w") as f:
-            json.dump({"seen": sorted(seen)}, f)
-        log(f"sent mf-{n} ({'verified' if ok else 'NOT verified'})")
+            json.dump({"seen": sorted(seen), "partial": partial}, f)
+        log(f"mf-{n} ({'verified' if ok else 'NOT verified'}): sent to {len(reached)} chat(s)" + (f", {len(failed)} retried next run" if failed else ""))
     if not new:
         log(f"nothing new (latest mf-{published[-1] if published else '—'})")
 

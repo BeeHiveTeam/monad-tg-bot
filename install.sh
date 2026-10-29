@@ -242,10 +242,15 @@ else
 fi
 
 say ""
-say "Optional: ${B}$DEST/monad-stall-watchdog${N} restarts monad-bft if blocks stop advancing."
-say "Add it to root's crontab if you want that safety net."
-say "Optional: ${B}$DEST/mf-announce-watch${N} sends each new Monad Foundation announcement, signature checked:"
-say "  ${B}*/10 * * * * CFG=$DEST/config.env $DEST/mf-announce-watch >> /var/log/mf-announce-watch.log 2>&1${N}  (root's crontab)"
+# Root runs these from cron, so root must own the copy it runs: $DEST belongs to $RUN_USER, and a
+# script there in root's crontab made whoever controls the bot root within minutes (audit A5).
+say "Optional: ${B}monad-stall-watchdog${N} restarts monad-bft if blocks stop advancing;"
+say "${B}mf-announce-watch${N} sends each new Monad Foundation announcement, signature checked."
+say "Install root-owned copies and run those from root's crontab (never the files in $DEST):"
+say "  ${B}sudo install -o root -g root -m 755 $DEST/monad-stall-watchdog $DEST/mf-announce-watch /usr/local/bin/${N}"
+say "  ${B}*/5 * * * * /usr/local/bin/monad-stall-watchdog >> /var/log/monad-stall-watchdog.log 2>&1${N}"
+say "  ${B}*/10 * * * * CFG=$DEST/config.env /usr/local/bin/mf-announce-watch >> /var/log/mf-announce-watch.log 2>&1${N}"
+say "  (re-run the install line after each update: cron keeps running the old copy until then)"
 say ""
 ok "Done. Send the bot ${B}/status${N} to check it answers."
 say ""
