@@ -9,7 +9,9 @@ Pure stdlib (urllib, json, subprocess). Single-threaded loop:
 Config: /opt/monad-tg-bot/config.env   State: /opt/monad-tg-bot/state.json
 Runs as root (needs systemctl/journalctl/df and the root-owned watchdog log).
 """
-import calendar, json, os, re, ssl, subprocess, sys, time, urllib.parse, urllib.request
+import validator_feed
+
+import calendar, json, math, os, re, signal, ssl, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 
 # --- IPv4 вперёд ---------------------------------------------------------------
 # api.telegram.org отдаёт и A, и AAAA. На хосте с глобальным IPv6, у которого маршрут до
@@ -95,6 +97,8 @@ def load_cfg():
     return cfg
 
 CFG = load_cfg()
+FEED_NETWORK = CFG.get("VALIDATOR_FEED_NETWORK", os.getenv("VALIDATOR_FEED_NETWORK", "")).strip().lower()
+FEED_SECP = CFG.get("VALIDATOR_FEED_SECP", os.getenv("VALIDATOR_FEED_SECP", "")).strip().lower()
 TOKEN = CFG.get("BOT_TOKEN", "").strip()
 ALLOWED = set(x.strip() for x in CFG.get("ALLOWED_CHAT_IDS", "").split(",") if x.strip())
 CHECK_INTERVAL   = int(CFG.get("CHECK_INTERVAL", "60"))
@@ -123,11 +127,11 @@ def tg(method, params=None, timeout=35):
             body = json.load(e)
         except Exception:
             body = {"ok": False, "error_code": e.code}
-        sys.stderr.write("tg %s error: %s %s\n" % (method, e, body.get("description", "")))
+        sys.stderr.write("tg %s: HTTP %d\n" % (method, e.code))
         sys.stderr.flush()
         return body
     except Exception as e:
-        sys.stderr.write("tg %s error: %s\n" % (method, e)); sys.stderr.flush()
+        sys.stderr.write("tg %s error: %s\n" % (method, type(e).__name__)); sys.stderr.flush()
         return None
 
 # ── i18n ──────────────────────────────────────────────────────────────────────
@@ -158,9 +162,7 @@ T = {
   "a_val_in":    {"en": "✅ Validator ENTERED the active set (self stake %.2f%%)",
                   "ru": "✅ Валидатор ВОШЁЛ в активный сет (свой стейк %.2f%%)",
                   "de": "✅ Validator IST im aktiven Set (Eigenanteil %.2f%%)"},
-  "a_val_out":   {"en": "🔴 Validator LEFT the active set — it no longer signs blocks",
-                  "ru": "🔴 Валидатор ВЫШЕЛ из активного сета — блоки больше не подписываются",
-                  "de": "🔴 Validator hat das aktive Set VERLASSEN — signiert keine Blöcke mehr"},
+  "a_val_out":   {"en": "ℹ️ Local node: validator left the active set", "ru": "ℹ️ По данным ноды, валидатор вышел из активного набора", "de": "ℹ️ Laut lokalem Node hat der Validator das aktive Set verlassen"},
   "a_val_id":    {"en": "⚠️ Validator id changed: #%s -> #%s. The node key was re-registered.",
                   "ru": "⚠️ Изменился id валидатора: #%s -> #%s. Ключ ноды перерегистрирован.",
                   "de": "⚠️ Validator-ID geändert: #%s -> #%s. Node-Key neu registriert."},
@@ -310,20 +312,31 @@ def broadcast(text, st=None):
     """Шлёт алерт всем; недоставленное кладёт в очередь st для ретрая."""
     for cid in ALLOWED:
         if send(cid, text, kb=True):
-            sys.stderr.write("alert delivered to %s: %s\n" % (cid, text.splitlines()[0][:60]))
+            sys.stderr.write("alert delivered\n")
         elif st is not None:
             st.setdefault("pending_alerts", []).append({"cid": cid, "text": text, "ts": time.time()})
-            sys.stderr.write("alert QUEUED (send failed) for %s\n" % cid)
+            sys.stderr.write("alert QUEUED (send failed)\n")
 
 def retry_pending(st):
     """Ретрай недоставленных алертов (переживают сетевые дыры к Telegram)."""
-    pend = st.get("pending_alerts") or []
+    now = time.time()
+    pend = []
+    queue = st.get("pending_alerts")
+    for a in queue if isinstance(queue, list) else ():
+        if not isinstance(a, dict) or not isinstance(a.get("cid"), str) or a["cid"] not in ALLOWED:
+            continue
+        ts = a.get("ts")
+        if (isinstance(a.get("text"), str) and type(ts) in (int, float)
+                and now - PENDING_TTL_SEC <= ts <= now):
+            pend.append(a)
+    pend = pend[-PENDING_MAX:]
     if not pend:
+        st["pending_alerts"] = []
         return
     left = []
     for a in pend[:20]:
         if send(a["cid"], tr("a_repeat") + a["text"], kb=True):
-            sys.stderr.write("queued alert delivered to %s\n" % a["cid"])
+            sys.stderr.write("queued alert delivered\n")
         else:
             left.append(a)
     # Cap + TTL: очередь не ограничивалась и не истекала. При долгой недоступности
@@ -331,10 +344,7 @@ def retry_pending(st):
     # отправок по 35с — до ~12 минут блокировки тика: не идёт long-poll (команды не
     # отвечают) и не выполняются проверки. Старые алерты приезжали через часы без
     # отметки времени и читались как свежая авария.
-    keep = (left + pend[20:])[-PENDING_MAX:]
-    now = time.time()
-    st["pending_alerts"] = [a for a in keep
-                            if now - float(a.get("ts") or now) <= PENDING_TTL_SEC]
+    st["pending_alerts"] = left + pend[20:]
 
 # ---------- shell helpers ----------
 def sh(cmd, timeout=10):
@@ -343,11 +353,7 @@ def sh(cmd, timeout=10):
     Оставлено для мест, где различать эти два случая не нужно. Там, где нужно
     (состояние сервисов, диск, счётчики), используй sh_try().
     """
-    try:
-        return subprocess.run(cmd, shell=True, capture_output=True, text=True,
-                              timeout=timeout).stdout.strip()
-    except Exception:
-        return ""
+    return sh_try(cmd, timeout)[1]
 
 def sh_try(cmd, timeout=10):
     """(получилось, вывод). Отличает «команда не выполнилась» от «пустой вывод».
@@ -361,12 +367,19 @@ def sh_try(cmd, timeout=10):
     а journalctl/grep оставались осиротевшими и жгли IO рядом с нодой.
     """
     try:
-        p = subprocess.run(cmd, shell=True, capture_output=True, text=True,
-                           timeout=timeout, start_new_session=True)
-        return (p.returncode == 0), p.stdout.strip()
-    except subprocess.TimeoutExpired:
-        return False, ""
-    except Exception:
+        with subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, start_new_session=True) as proc:
+            try:
+                out, _ = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.communicate()
+                return False, ""
+            return proc.returncode == 0, out.strip()
+    except (OSError, ValueError):
         return False, ""
 
 def rpc(method, params=None):
@@ -430,11 +443,11 @@ def svc_restarts(s):
 def get_sync():
     syncing = rpc("eth_syncing")
     blk = rpc("eth_blockNumber")
-    ts  = None
     b = rpc("eth_getBlockByNumber", ["latest", False])
-    if isinstance(b, dict) and b.get("timestamp"):
-        ts = int(b["timestamp"], 16)
-    height = int(blk, 16) if blk else None
+    def quantity(v):
+        return int(v, 16) if isinstance(v, str) and re.fullmatch(r"0x[0-9a-fA-F]{1,16}", v) else None
+    ts = quantity(b.get("timestamp")) if isinstance(b, dict) else None
+    height = quantity(blk)
     lag = (int(time.time()) - ts) if ts else None
     return {"syncing": syncing, "height": height, "lag": lag}
 
@@ -446,7 +459,7 @@ def get_disk():
     # файловую систему, а правила покрывали все. Заполнение /var или отдельного тома оставалось
     # не покрытым ничем: Prometheus молчал по договорённости, бот туда не смотрел.
     # Берём самую заполненную ФС — она и определяет, когда звать людей.
-    ok, out = sh_try("df -P -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | tail -n +2")
+    ok, out = sh_try("df -P -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null")
     if not ok:
         return {"pct": None, "avail_gb": None, "known": False}
     worst = None
@@ -706,14 +719,17 @@ def self_stake_bps():
         return None, False
     vals = []
     for line in txt.splitlines():
-        if line.startswith("#") or not line.startswith("monad_state_node_state_self_stake_bps"):
+        if not re.match(r"^monad_state_node_state_self_stake_bps(?:\{|\s)", line):
             continue
         parts = re.sub(r"\{[^}]*\}", "", line).split()
         if len(parts) >= 2:
             try:
-                vals.append(float(parts[1]))
+                value = float(parts[1])
+                if not math.isfinite(value) or not 0 <= value <= 10000:
+                    return None, False
+                vals.append(value)
             except ValueError:
-                pass
+                return None, False
     if len(vals) != 1:
         return None, False
     return vals[0], True
@@ -727,9 +743,17 @@ def _get_validator(vid):
     """Слова ответа get_validator(vid), или None если вызов не удался."""
     res = rpc("eth_call", [{"to": STAKING_PRECOMPILE,
                             "data": GET_VALIDATOR_SEL + ("%064x" % vid)}, "latest"])
-    if not isinstance(res, str) or len(res) < 2 + 64 * 12:
+    if (not isinstance(res, str) or len(res) < 2 + 64 * 12
+            or (len(res) - 2) % 64 or not re.fullmatch(r"0x[0-9a-fA-F]+", res)):
         return None
-    return res[2:]
+    h = res[2:]
+    if _registered(h):
+        offset = _word(h, 10)
+        if offset < 12 * 32 or offset % 32 or offset * 2 + 64 > len(h):
+            return None
+        if _word(h, offset // 32) != 33 or offset * 2 + 64 + 66 > len(h):
+            return None
+    return h
 
 
 def _val_secp(h):
@@ -750,15 +774,24 @@ def _registry_top(spent):
     поиск вниз отсюда находит её за единицы вызовов вместо обхода всего реестра.
     """
     hi = 1
-    while _registered(_get_validator(hi)) and hi < 1 << 20:
+    while hi <= 1 << 20:
+        record = _get_validator(hi)
         spent[0] += 1
+        if record is None:
+            return None
+        if not _registered(record):
+            break
         hi *= 2
-    spent[0] += 1
+    else:
+        return None
     lo = hi // 2
     while lo + 1 < hi:
         mid = (lo + hi) // 2
         spent[0] += 1
-        if _registered(_get_validator(mid)):
+        record = _get_validator(mid)
+        if record is None:
+            return None
+        if _registered(record):
             lo = mid
         else:
             hi = mid
@@ -805,7 +838,7 @@ def validator_lookup():
 
     spent = [0]
     top = _registry_top(spent)
-    if top < 1:
+    if top is None or top < 1:
         return "unknown", {"why": "rpc"}
 
     # Отрицательный ответ тоже кешируется, иначе фулл-нода обходила бы весь реестр каждую минуту
@@ -980,9 +1013,17 @@ def load_state():
         return {}
 
 def save_state(st):
-    tmp = STATE_PATH + ".tmp"
-    with open(tmp, "w") as f: json.dump(st, f)
-    os.replace(tmp, STATE_PATH)
+    directory = os.path.dirname(os.path.abspath(STATE_PATH))
+    tmp = tempfile.NamedTemporaryFile(mode="w", dir=directory, suffix=".tmp", delete=False)
+    try:
+        with tmp:
+            json.dump(st, tmp)
+        os.replace(tmp.name, STATE_PATH)
+    finally:
+        try:
+            os.unlink(tmp.name)
+        except FileNotFoundError:
+            pass
 
 def monitor(st):
     alerts = []
@@ -1195,6 +1236,12 @@ def monitor(st):
         alerts.append(tr("a_wd_back"))
         st["wd_dead"] = False
 
+    try:
+        alerts.extend(validator_feed.poll(st, FEED_NETWORK, FEED_SECP, _lang, int(time.time())))
+    except Exception as exc:
+        # An external provider or a configuration error must not suppress local alerts.
+        sys.stderr.write("validator feed error: %s\n" % exc)
+
     if alerts:
         broadcast("\n\n".join(alerts), st)
     retry_pending(st)
@@ -1204,18 +1251,25 @@ def monitor(st):
 CB_SEEN = {}  # (cid:data) -> ts последнего исполнения кнопки, для дебаунса
 
 def dispatch(cid, cmd):
+    global _lang
     # общий диспетчер для /команд и нажатий кнопок
     if cmd == "status":   send(cid, fmt_status(), kb=True)
     elif cmd == "sync":   send(cid, fmt_sync(), kb=True)
     elif cmd == "disk":   send(cid, fmt_disk(), kb=True)
     elif cmd == "waltrace": send(cid, fmt_waltrace(), kb=True)
     elif cmd == "node":   send(cid, fmt_node(), kb=True)
-    elif cmd in ("validator", "val", "stake"): send(cid, fmt_validator(), kb=True)
+    elif cmd in ("validator", "val", "stake"):
+        message = fmt_validator()
+        if FEED_NETWORK in validator_feed.NETWORKS and FEED_SECP:
+            state = load_state().get("validator_feed", {})
+            if (state.get("network"), state.get("secp")) != (FEED_NETWORK, FEED_SECP):
+                state = {"network": FEED_NETWORK}
+            message += "\n\n" + validator_feed.describe(state, _lang, time.time())
+        send(cid, message, kb=True)
     elif cmd == "help":   send(cid, tr("help") % HOST, kb=True)
     elif cmd == "lang":
         # Cycle EN -> RU -> DE. Show the full help right away: Telegram does not re-render
         # earlier messages, so a bare confirmation looks like nothing changed.
-        global _lang
         order = ["en", "ru", "de"]
         _lang = order[(order.index(_lang) + 1) % len(order)] if _lang in order else "en"
         st = load_state(); st["lang"] = _lang; save_state(st)
@@ -1257,7 +1311,7 @@ def handle_callback(cb):
     key = cid + ":" + data
     now = time.time()
     if now - CB_SEEN.get(key, 0) < 10:
-        sys.stderr.write("debounce %s\n" % key)
+        sys.stderr.write("callback debounced\n")
         return
     CB_SEEN[key] = now
     t1 = time.time()

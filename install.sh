@@ -87,18 +87,30 @@ esac
 say ""
 say "Install directory: ${B}${DEST}${N}"
 
-# ── fetch ────────────────────────────────────────────────────────────────────
+# A checkout supplies its own matching files. A standalone/piped installer uses GitHub.
+checkout=""
+if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+  here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+  if [[ -e "$here/.git" && -f "$here/config.env.example" ]]; then checkout=$here; fi
+fi
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
-for f in bot.py config.env.example monad-tg-bot.service monad-stall-watchdog mf-announce-watch; do
-  curl -fsSL "$REPO_RAW/$f" -o "$TMP/$f" || die "Could not download $f"
+for f in bot.py validator_feed.py config.env.example monad-tg-bot.service monad-stall-watchdog monad-node-role mf-announce-watch; do
+  if [[ -n "$checkout" ]]; then
+    cp -- "$checkout/$f" "$TMP/$f" || die "Missing checkout file: $f"
+  else
+    curl -fsSL "$REPO_RAW/$f" -o "$TMP/$f" || die "Could not download $f"
+  fi
 done
-python3 -m py_compile "$TMP/bot.py" || die "Downloaded bot.py does not compile — not installing it."
+python3 -m py_compile "$TMP/bot.py" "$TMP/validator_feed.py" || die "Downloaded bot.py does not compile — not installing it."
 python3 -m py_compile "$TMP/mf-announce-watch" || die "Downloaded mf-announce-watch does not compile — not installing it."
-ok "Downloaded and verified bot.py"
+bash -n "$TMP/monad-node-role" && bash -n "$TMP/monad-stall-watchdog" || die "Invalid role or watchdog script"
+ok "Prepared bot and monitoring scripts"
 
 $SUDO mkdir -p "$DEST"
+$SUDO install -m 644 "$TMP/validator_feed.py" "$DEST/validator_feed.py"
 $SUDO cp "$TMP/bot.py" "$DEST/bot.py"
 $SUDO cp "$TMP/config.env.example" "$DEST/config.env.example"
+$SUDO install -m 755 "$TMP/monad-node-role" "$DEST/monad-node-role"
 $SUDO cp "$TMP/monad-stall-watchdog" "$DEST/monad-stall-watchdog"
 $SUDO chmod +x "$DEST/monad-stall-watchdog"
 $SUDO cp "$TMP/mf-announce-watch" "$DEST/mf-announce-watch"
@@ -247,7 +259,7 @@ say ""
 say "Optional: ${B}monad-stall-watchdog${N} restarts monad-bft if blocks stop advancing;"
 say "${B}mf-announce-watch${N} sends each new Monad Foundation announcement, signature checked."
 say "Install root-owned copies and run those from root's crontab (never the files in $DEST):"
-say "  ${B}sudo install -o root -g root -m 755 $DEST/monad-stall-watchdog $DEST/mf-announce-watch /usr/local/bin/${N}"
+say "  ${B}sudo install -o root -g root -m 755 $DEST/monad-node-role $DEST/monad-stall-watchdog $DEST/mf-announce-watch /usr/local/bin/${N}"
 say "  ${B}*/5 * * * * /usr/local/bin/monad-stall-watchdog >> /var/log/monad-stall-watchdog.log 2>&1${N}"
 say "  ${B}*/10 * * * * CFG=$DEST/config.env /usr/local/bin/mf-announce-watch >> /var/log/mf-announce-watch.log 2>&1${N}"
 say "  (re-run the install line after each update: cron keeps running the old copy until then)"

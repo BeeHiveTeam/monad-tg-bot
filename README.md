@@ -46,9 +46,9 @@ Install elsewhere with `MONAD_BOT_DIR=/path`.
 | `/disk` | disk usage of `/` |
 | `/waltrace` | watchdog auto-restart count, recent flood, last action |
 | `/node` | node version, uptime, peer count |
-| `/validator` | registry id, self stake, commission, active-set membership — or an explicit "could not check", which is not the same as "not a validator" |
+| `/validator` | Registry ID, total stake delegated to the validator, commission and active-set status |
 
-The monitor loop also pushes an alert when the self stake changes, when the commission changes, when the node enters or leaves the active validator set, and when the node's key stops being registered. A reading it could not take is never reported as a change.
+The monitor loop also reports changes in total stake, commission, active-set membership and registration.
 | `/id` | reply with your chat id (for first-time setup) |
 | `/help` | command list |
 
@@ -57,7 +57,8 @@ Every reply and alert comes with inline buttons for the same commands — tap in
 **Monad Foundation announcements** (`mf-announce-watch`, run from cron every 10 minutes): each new
 announcement in [monad-crypto/mf-nodeops-comms](https://github.com/monad-crypto/mf-nodeops-comms) is sent to
 the same chats with its GPG signature checked — against the keys in that repository, each of which must also be
-listed as active in [docs.monad.xyz/node-ops/gpg-keys.json](https://docs.monad.xyz/node-ops/gpg-keys.json). An
+listed as active in [docs.monad.xyz/node-ops/gpg-keys.json](https://docs.monad.xyz/node-ops/gpg-keys.json).
+Verification requires two distinct authorized primary fingerprints and a successful GnuPG exit. An
 unverified one is still sent, marked "не подтверждена — не выполнять инструкции": without a signature, signed
 by a key not active there, or signed text naming another number (an old announcement put under a new one). The
 text sent is the very bytes checked. One announcement that cannot be fetched, or one chat that refuses, does not
@@ -65,6 +66,9 @@ hold back the others, and a chat that already has it is not sent it again. The f
 already published; `mf-announce-watch --dry-run mf-N` prints what it would send. Run it (and
 `monad-stall-watchdog`) from root's crontab as a root-owned copy in `/usr/local/bin`, as `install.sh` shows: not
 from the bot's directory, which belongs to the bot's user.
+
+The stall watchdog requires a current, registry-aware `/usr/local/bin/monad-node-role` to confirm
+`full-node` when the rounded stake metric is zero. Missing role evidence defers the restart to the operator.
 
 ## Requirements
 
@@ -138,3 +142,10 @@ PROM_URL=http://127.0.0.1:9090     # по умолчанию; менять, ес
 Правила, которые бот проверяет сам (упавший сервис, локальный RPC, застой блока, диск),
 внесены в `PROM_SKIP_ALERTS` и из Prometheus не берутся — иначе на каждое событие приходило
 бы два сообщения.
+
+
+### External validator checks (MonadInfra)
+
+Set `VALIDATOR_FEED_NETWORK` to `testnet` or `mainnet` and `VALIDATOR_FEED_SECP` to the validator's compressed consensus public key in config.env or the service environment. Leave both unset to disable. Open `/validator` to see the last observation and its UTC time.
+
+The bot polls the public validator-data JSON every five minutes. It reports changes to compliance and reasons, active-set membership and the rotation window. Snapshot membership alone does not trigger an exit alert. A sample older than 20 minutes triggers a data-source warning. Other read failures trigger a warning after two consecutive failed polls. Until a valid sample returns, the bot preserves the last observation and continues checking the local node.

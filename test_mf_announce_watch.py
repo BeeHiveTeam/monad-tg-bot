@@ -10,6 +10,8 @@ import os
 import tempfile
 import unittest
 import urllib.error
+from subprocess import CompletedProcess
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 loader = importlib.machinery.SourceFileLoader("maw", os.path.join(HERE, "mf-announce-watch"))
@@ -146,6 +148,23 @@ class Network(unittest.TestCase):
             maw.get = real_get
         self.assertFalse(ok)
         self.assertIn("ДРУГОГО АНОНСА", detail)
+
+
+class Quorum(unittest.TestCase):
+    def test_requires_two_distinct_active_primary_keys(self):
+        primary1, primary2 = "1" * 40, "2" * 40
+        docs = json.dumps({p: {"status": "active", "fingerprint": p} for p in (primary1, primary2)})
+        def get(url, binary=False):
+            return docs if url == maw.DOCS_KEYS else b"fixture"
+        for keys, rc, expected in [([primary1], 0, False), ([primary1, primary1], 0, False),
+                                   ([primary1, "3" * 40], 0, False), ([primary1, primary2], 2, False),
+                                   ([primary1, primary2], 0, True)]:
+            with self.subTest(keys=keys, rc=rc):
+                lines = "\n".join(f"[GNUPG:] VALIDSIG {key} 2026-11-20 1 0 4 0 22 8 00 {key}" for key in keys)
+                with patch.object(maw, "get", get), patch.object(maw, "listing", return_value=[]), \
+                        patch.object(maw.subprocess, "run", return_value=CompletedProcess([], rc, stdout=lines)):
+                    ok, _ = maw.verify(15, b"MF Announcement #15\n")
+                self.assertEqual(ok, expected)
 
 
 if __name__ == "__main__":

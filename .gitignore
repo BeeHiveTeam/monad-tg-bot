@@ -1,5 +1,15 @@
 # secrets / runtime — never commit
 config.env
+config.env.*
+!config.env.example
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+validator.json
+mf-announce-watch.json
 state.json
 *.tmp
 

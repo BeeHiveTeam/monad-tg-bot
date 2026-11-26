@@ -22,30 +22,53 @@ COOLDOWN_MIN=${COOLDOWN_MIN:-60}
 NOW=$(date +%s)
 TS() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
-[ "$(systemctl is-active monad-bft 2>/dev/null)" = "active" ] || { echo "$(TS) SKIP — monad-bft не active"; exit 0; }
+exec 9>"$STATE.lock" || exit 1
+flock -n 9 || exit 0
+PREV_H=unknown; PREV_T=$NOW; LAST_RESTART=0
+if [ -f "$STATE" ]; then
+  if ! read -r PREV_H PREV_T LAST_RESTART < "$STATE" ||
+     ! [[ $PREV_H =~ ^(unknown|[0-9]+)$ && $PREV_T =~ ^[0-9]+$ && $LAST_RESTART =~ ^[0-9]+$ ]]; then
+    echo "$(TS) ERROR — некорректный файл состояния, требуется проверка"; exit 1
+  fi
+fi
+save_state() {
+  local tmp
+  tmp=$(mktemp "$STATE.XXXXXX") || return 1
+  if printf '%s %s %s\n' "$1" "$2" "$3" > "$tmp" && mv -f -- "$tmp" "$STATE"; then return 0; fi
+  rm -f -- "$tmp"
+  return 1
+}
+
+[ "$(systemctl is-active monad-bft 2>/dev/null)" = "active" ] || {
+  save_state unknown "$NOW" "$LAST_RESTART" || exit 1
+  echo "$(TS) SKIP — monad-bft не active"; exit 0
+}
 
 # грейс после старта сервиса (statesync-окно)
 START=$(systemctl show monad-bft -p ExecMainStartTimestamp --value 2>/dev/null)
-START_EPOCH=$(date -d "$START" +%s 2>/dev/null || echo 0)
+if [ -z "$START" ] || ! START_EPOCH=$(date -d "$START" +%s 2>/dev/null); then
+  save_state unknown "$NOW" "$LAST_RESTART" || exit 1
+  echo "$(TS) NO-DATA — время запуска monad-bft неизвестно, рестарт отложен"; exit 0
+fi
 if [ $((NOW - START_EPOCH)) -lt $((GRACE_MIN * 60)) ]; then
+  save_state unknown "$NOW" "$LAST_RESTART" || exit 1
   echo "$(TS) SKIP — сервис моложе ${GRACE_MIN} мин (statesync-грейс)"; exit 0
 fi
 
 # Пробелы вокруг двоеточия допустимы в JSON: шаблон без них молча превращал любой ответ
 # форматирующего сервера в «RPC пуст» и отключал сторож насовсем.
-HEX=$(curl -s --max-time 8 -X POST $RPC -H 'Content-Type: application/json' \
+HEX=$(curl -s --max-time 8 -X POST "$RPC" -H 'Content-Type: application/json' \
   --data '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' 2>/dev/null \
   | grep -oE '"result"[[:space:]]*:[[:space:]]*"0x[0-9a-f]+"' | grep -oE '0x[0-9a-f]+')
 if [ -z "$HEX" ]; then
+  save_state unknown "$NOW" "$LAST_RESTART" || exit 1
   echo "$(TS) NO-DATA — RPC пуст (statesync?), stall не считаем"; exit 0
 fi
 H=$((HEX))
 
-read -r PREV_H PREV_T LAST_RESTART < "$STATE" 2>/dev/null || { PREV_H=0; PREV_T=$NOW; LAST_RESTART=0; }
-
-if [ "$H" -ne "$PREV_H" ]; then
-  echo "$H $NOW $LAST_RESTART" > "$STATE"
-  echo "$(TS) OK — блок $H растёт"
+if [ "$PREV_H" = unknown ] || [ "$H" -ne "$PREV_H" ]; then
+  save_state "$H" "$NOW" "$LAST_RESTART" || exit 1
+  echo "$(TS) OBSERVED — высота блока $H"
   exit 0
 fi
 
@@ -70,39 +93,41 @@ fi
 # ВТОРОЕ поле, а не последнее: у коллектора последнее — timestamp (~1.8e12), и нода с нулевым
 # стейком была бы объявлена активным валидатором.
 NODE_METRICS=${NODE_METRICS:-http://127.0.0.1:9143/metrics}
-VSTATE=${VSTATE:-/var/lib/monad-stall-watchdog.validator}
 
 BPS=$(curl -s --max-time 5 "$NODE_METRICS" 2>/dev/null \
   | grep -E '^monad_state_node_state_self_stake_bps([{ ]|$)' | tr -d '\r' \
   | sed 's/{[^}]*}//' | awk '{print $2}')
 BPS_LINES=$(printf '%s' "$BPS" | grep -c . || true)
 
-if [ "$BPS_LINES" = "1" ] && printf '%s' "$BPS" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then
-  if [ "${BPS%%.*}" -gt 0 ] 2>/dev/null; then
-    # Один раз увидев себя в сете, запоминаем: дальше молчание метрик трактуем осторожно.
-    echo 1 > "$VSTATE" 2>/dev/null || true
+if [ "$BPS_LINES" = "1" ] && awk -v n="$BPS" 'BEGIN {exit !(n ~ /^[0-9]+([.][0-9]+)?$/ && n+0 <= 10000)}'; then
+  if awk -v n="$BPS" 'BEGIN {exit !(n+0 > 0)}'; then
     if [ "${ALLOW_VALIDATOR_RESTART:-0}" != "1" ]; then
       echo "$(TS) BLOCKED — self_stake_bps=$BPS: нода В АКТИВНОМ СЕТЕ, рестарт может стоить блоков."
       echo "$(TS)   stall $((STUCK_SEC / 60)) мин. НУЖНО ВМЕШАТЕЛЬСТВО ВРУЧНУЮ (или ALLOW_VALIDATOR_RESTART=1)."
       exit 0
     fi
     echo "$(TS) WARN — активный валидатор, но ALLOW_VALIDATOR_RESTART=1: перезапускаю намеренно."
-  else
-    echo 0 > "$VSTATE" 2>/dev/null || true
+  elif [ "${ALLOW_VALIDATOR_RESTART:-0}" != "1" ]; then
+    # Нулевой округлённый вес сам по себе не устанавливает роль.
+    role_check=${ROLE_CHECK:-/usr/local/bin/monad-node-role}
+    if ! role=$("$role_check" 2>/dev/null) || [ "$role" != "full-node" ]; then
+      echo "$(TS) BLOCKED — при нулевом весе роль full-node не подтверждена."; exit 0
+    fi
   fi
 else
-  # Метрику прочитать не смогли. Это НЕ ноль: молчать про неизвестность и перезапускать вслепую
-  # нельзя, если нода уже бывала в сете. Если не бывала — глушить восстановление на фулл-ноде
-  # из-за упавшего эндпоинта тоже неправильно: чиним то, ради чего сторож и создан, но громко.
-  if [ "$(cat "$VSTATE" 2>/dev/null)" = "1" ] && [ "${ALLOW_VALIDATOR_RESTART:-0}" != "1" ]; then
-    echo "$(TS) BLOCKED — self_stake_bps не прочитан, а нода РАНЕЕ была в активном сете."
+  # Роль может измениться на границе эпохи, пока метрики недоступны.
+  if [ "${ALLOW_VALIDATOR_RESTART:-0}" != "1" ]; then
+    echo "$(TS) BLOCKED — текущую роль по self_stake_bps подтвердить не удалось."
     echo "$(TS)   stall $((STUCK_SEC / 60)) мин. НУЖНО ВМЕШАТЕЛЬСТВО ВРУЧНУЮ (или ALLOW_VALIDATOR_RESTART=1)."
     exit 0
   fi
-  echo "$(TS) ALERT — self_stake_bps не прочитан ($NODE_METRICS); в активном сете нода не бывала — перезапускаю."
+  echo "$(TS) WARN — роль неизвестна, оператор явно разрешил перезапуск."
 fi
 
 echo "$(TS) ACTION — блок $H не растёт $((STUCK_SEC / 60)) мин: restarting monad-bft"
-systemctl restart monad-bft
-echo "$H $NOW $NOW" > "$STATE"
+save_state "$H" "$PREV_T" "$NOW" || exit 1
+if ! systemctl restart monad-bft; then
+  echo "$(TS) ERROR — перезапуск monad-bft не удался, повтор после cooldown"; exit 1
+fi
+save_state "$H" "$NOW" "$NOW" || exit 1
 echo "$(TS) restarted monad-bft (stall-watchdog)"

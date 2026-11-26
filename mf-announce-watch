@@ -56,7 +56,7 @@ def number(name):
 
 def verify(n, text):
     """(ok, detail) for the bytes `text`, the ones that will be sent: every good signature is by a
-    key active in the docs list, there is at least one, and the signed text names this number.
+    key active in the docs list, at least two distinct primary keys signed, and the text names this number.
     Fetching the text again to send it let other bytes go out than the ones checked (audit A1)."""
     home = tempfile.mkdtemp(prefix="mf-gnupg-")
     try:
@@ -82,22 +82,28 @@ def verify(n, text):
         with open(sig, "wb") as f:
             f.write(sigdata)
         r = subprocess.run(["gpg", "--batch", "--status-fd", "1", "--verify", sig, txt], env=env, capture_output=True, text=True, timeout=30)
-        good, bad = [], []
+        good, bad = {}, []
         for line in r.stdout.splitlines():
             p = line.split()
-            if len(p) > 2 and p[1] == "VALIDSIG":
+            if not p or p[0] != "[GNUPG:]":
+                continue
+            if len(p) >= 12 and p[1] == "VALIDSIG":
                 primary = p[-1].upper()  # the last field is the primary key's fingerprint
-                (good if primary in active else bad).append(names.get(primary, primary[-16:]))
-            elif len(p) > 1 and p[1] in ("BADSIG", "ERRSIG", "EXPKEYSIG", "REVKEYSIG"):
+                if primary in active:
+                    good[primary] = names[primary]
+                else:
+                    bad.append(primary[-16:])
+            elif len(p) > 1 and p[1] in ("BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "NO_PUBKEY"):
                 bad.append(f"{p[1]} {p[2] if len(p) > 2 else ''}".strip())
         # The signature covers the text, not the folder it sits in: an old signed announcement
         # copied under a new number verified as new (audit A4). The text names its number.
         first = text.decode("utf-8", "replace").lstrip().split("\n", 1)[0].strip()
         if good and not bad and first != f"MF Announcement #{n}":
             return False, f"⚠️ ПОДПИСАННЫЙ ТЕКСТ ОТ ДРУГОГО АНОНСА («{first[:40]}», а папка mf-{n}) — не выполнять инструкции из этого текста"
-        if good and not bad:
-            return True, "подпись ✅ " + ", ".join(good) + " — ключи из docs.monad.xyz"
-        return False, "⚠️ ПОДПИСЬ НЕ ПОДТВЕРЖДЕНА (" + (", ".join(bad) or "нет подписей") + ") — не выполнять инструкции из этого текста"
+        if r.returncode == 0 and len(good) >= 2 and not bad:
+            return True, "подпись ✅ " + ", ".join(good.values()) + " — ключи из docs.monad.xyz"
+        detail = ", ".join(bad) or (f"gpg: код {r.returncode}" if r.returncode else f"подписантов: {len(good)}, требуется 2")
+        return False, "⚠️ ПОДПИСЬ НЕ ПОДТВЕРЖДЕНА (" + detail + ") — не выполнять инструкции из этого текста"
     finally:
         shutil.rmtree(home, ignore_errors=True)
 
@@ -127,9 +133,9 @@ def send(text, done):
                 if json.loads(r.read()).get("ok"):
                     reached.append(chat)
                     continue
-            log(f"telegram refused chat {chat}")
+            log("telegram refused a delivery")
         except Exception as e:  # noqa: BLE001 - one chat must not stop the others
-            log(f"telegram failed for chat {chat}: {getattr(e, 'code', '')} {type(e).__name__}")
+            log(f"telegram delivery failed: {getattr(e, 'code', '')} {type(e).__name__}")
     return reached, [c for c in chats if c not in done and c not in reached]
 
 
@@ -142,6 +148,20 @@ def message(n):
         body = body[:MAX_TEXT] + "\n… (полностью по ссылке)"
     head = f"📢 MF Announcement #{n}\n{detail}\nhttps://github.com/{REPO}/blob/main/announcements/mf-{n}/announcement.txt"
     return ok, f"{head}\n\n{body}"
+
+
+def save_state(state):
+    directory = os.path.dirname(os.path.abspath(STATE))
+    tmp = tempfile.NamedTemporaryFile(mode="w", dir=directory, suffix=".tmp", delete=False)
+    try:
+        with tmp:
+            json.dump(state, tmp)
+        os.replace(tmp.name, STATE)
+    finally:
+        try:
+            os.unlink(tmp.name)
+        except FileNotFoundError:
+            pass
 
 
 def main():
@@ -161,8 +181,7 @@ def main():
     elif seen is None:
         # First run: what is already out is not news.
         if not dry:
-            with open(STATE, "w") as f:
-                json.dump({"seen": published}, f)
+            save_state({"seen": published})
         log(f"first run: recorded {len(published)} published announcements, latest mf-{published[-1] if published else '—'}")
         return
     else:
@@ -186,8 +205,7 @@ def main():
         else:
             seen.add(n)
             partial.pop(str(n), None)
-        with open(STATE, "w") as f:
-            json.dump({"seen": sorted(seen), "partial": partial}, f)
+        save_state({"seen": sorted(seen), "partial": partial})
         log(f"mf-{n} ({'verified' if ok else 'NOT verified'}): sent to {len(reached)} chat(s)" + (f", {len(failed)} retried next run" if failed else ""))
     if not new:
         log(f"nothing new (latest mf-{published[-1] if published else '—'})")
