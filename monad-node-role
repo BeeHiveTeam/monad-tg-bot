@@ -73,8 +73,8 @@ fi
 # на 9143 его нет, у OTEL-коллектора на 8889 — есть. Брать $NF значит на втором эндпоинте
 # прочитать timestamp (~1.8e12) вместо значения и объявить активный сет при нулевом стейке.
 # Поэтому: срезаем блок меток и берём ВТОРОЕ поле — оно и есть значение в обоих случаях.
-BPS_RAW=$(curl "${CURLOPT[@]}" "$NODE_METRICS" 2>/dev/null \
-  | grep -E '^monad_state_node_state_self_stake_bps([{ ]|$)' | tr -d '\r' \
+metrics=$(curl "${CURLOPT[@]}" "$NODE_METRICS" 2>/dev/null) || finish unknown
+BPS_RAW=$(printf '%s\n' "$metrics" | grep -E '^monad_state_node_state_self_stake_bps([{ ]|$)' | tr -d '\r' \
   | sed 's/{[^}]*}//' | awk '{print $2}')
 LINES=$(printf '%s' "$BPS_RAW" | grep -c . || true)
 if [ "$LINES" -gt 1 ]; then vsay "несколько серий bps ($LINES) -> unknown"; finish unknown; fi
@@ -108,14 +108,24 @@ CACHED_ID=""
 if [[ -f "$CACHE" && ! -L "$CACHE" ]]; then
   read -r CACHED_ID < "$CACHE" || CACHED_ID=""
 fi
-RESULT=$(python3 - "$RPC" "$PRECOMPILE" "$SEL" "$SECP" "$MAX_ID" "$DEADLINE_S" "$CURL_T" "$CACHED_ID" <<'PYREG'
+# A successful lookup on another network cannot establish that this node is unregistered.
+network=$(grep -oE '(^|[,{])network="[^"]+"' <<< "$metrics" | cut -d'"' -f2 | sort -u)
+case "$network" in
+  testnet) expected_chain=10143 ;;
+  mainnet) expected_chain=143 ;;
+  "") expected_chain=${EXPECTED_CHAIN_ID:-} ;;
+  *) finish unknown ;;
+esac
+[[ "$expected_chain" == 10143 || "$expected_chain" == 143 ]] || finish unknown
+[[ -z "${EXPECTED_CHAIN_ID:-}" || "$EXPECTED_CHAIN_ID" == "$expected_chain" ]] || finish unknown
+RESULT=$(python3 - "$RPC" "$PRECOMPILE" "$SEL" "$SECP" "$MAX_ID" "$DEADLINE_S" "$CURL_T" "$CACHED_ID" "$expected_chain" <<'PYREG'
 import json
 import re
 import sys
 import time
 import urllib.request
 
-url, precompile, selector, wanted, maximum, budget, timeout, cached = sys.argv[1:]
+url, precompile, selector, wanted, maximum, budget, timeout, cached, expected_chain = sys.argv[1:]
 word = lambda n: n.to_bytes(32, "big")
 
 
@@ -158,6 +168,8 @@ try:
         raise ValueError("invalid limit")
     end = time.monotonic() + float(budget)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    if get("eth_chainId", []).lower() != hex(int(expected_chain)):
+        raise ValueError("RPC network mismatch")
     block = get("eth_blockNumber", [])
     if not re.fullmatch(r"0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)", block) or int(block, 16) == 0:
         raise ValueError("invalid block")

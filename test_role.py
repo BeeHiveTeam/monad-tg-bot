@@ -31,11 +31,13 @@ class Rpc(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        self.reply(("monad_state_node_state_self_stake_bps " + self.server.bps + "\n").encode())
+        self.reply(("monad_state_node_state_self_stake_bps " + self.server.bps + "\n" + self.server.labels).encode())
 
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if req["method"] == "eth_blockNumber":
+        if req["method"] == "eth_chainId":
+            value = self.server.chain
+        elif req["method"] == "eth_blockNumber":
             value = self.server.height
         else:
             vid = int(req["params"][0]["data"][10:], 16)
@@ -59,12 +61,14 @@ class Role(unittest.TestCase):
         self.addCleanup(thread.join)
         self.addCleanup(self.rpc.shutdown)
         self.rpc.bps = "0"
+        self.rpc.labels = ""
         self.rpc.records = {}
+        self.rpc.chain = "0x279f"
         self.rpc.height = "0x20"
         self.rpc.calls = []
         self.env = {
             "PATH": os.environ["PATH"], "ROLE_CONF": self.temp.name + "/absent.conf", "EXPECTED_SECP": WANTED,
-            "ROLE_CACHE_DIR": self.temp.name, "MAX_ID": "2",
+            "ROLE_CACHE_DIR": self.temp.name, "MAX_ID": "2", "EXPECTED_CHAIN_ID": "10143",
             "RPC": f"http://127.0.0.1:{self.rpc.server_port}",
             "NODE_METRICS": f"http://127.0.0.1:{self.rpc.server_port}/metrics",
         }
@@ -124,6 +128,26 @@ class Role(unittest.TestCase):
         self.rpc.height = "0x20"
         self.env["DEADLINE_S"] = "0"
         self.assertEqual(self.ask(), ("unknown", 0))
+        self.assertEqual(self.rpc.calls, [])
+
+    def test_network_mismatch_blocks_fullnode(self):
+        self.rpc.chain = "0x8f"
+        self.assertEqual(self.ask(), ("unknown", 0))
+        self.assertEqual(self.rpc.calls, [])
+        self.rpc.chain = "0x279f"
+        self.env.pop("EXPECTED_CHAIN_ID")
+        self.assertEqual(self.ask(), ("unknown", 0))
+
+    def test_network_labels_and_operator_override_agree(self):
+        self.env.pop("EXPECTED_CHAIN_ID")
+        self.rpc.labels = 'monad_info{network="testnet"} 1\n'
+        self.assertEqual(self.ask(), ("full-node", 0))
+        self.rpc.calls.clear()
+        self.env["EXPECTED_CHAIN_ID"] = "143"
+        self.assertEqual(self.ask("--is-validator"), ("unknown", 0))
+        self.env.pop("EXPECTED_CHAIN_ID")
+        self.rpc.labels += 'monad_info{network="mainnet"} 1\n'
+        self.assertEqual(self.ask("--is-validator"), ("unknown", 0))
         self.assertEqual(self.rpc.calls, [])
 
     def test_active_and_bad_pubkey(self):

@@ -68,7 +68,7 @@ already published; `mf-announce-watch --dry-run mf-N` prints what it would send.
 from the bot's directory, which belongs to the bot's user.
 
 The stall watchdog requires a current, registry-aware `/usr/local/bin/monad-node-role` to confirm
-`full-node` when the rounded stake metric is zero. Missing role evidence defers the restart to the operator.
+`full-node` when the rounded stake metric is zero. The helper compares the local metrics network with the RPC chain ID before reading the registry. If the metrics omit the network label, set `EXPECTED_CHAIN_ID=143` (mainnet) or `EXPECTED_CHAIN_ID=10143` (testnet) in `/etc/monad-node-role.conf`. Missing role evidence defers the restart to the operator.
 
 ## Requirements
 

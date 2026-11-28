@@ -115,7 +115,10 @@ def config():
             if "=" in line and not line.lstrip().startswith("#"):
                 k, v = line.rstrip("\n").split("=", 1)
                 vals[k.strip()] = v.strip().strip('"')
-    return vals["BOT_TOKEN"], [c.strip() for c in vals.get("ALLOWED_CHAT_IDS", "").split(",") if c.strip()]
+    chats = list(dict.fromkeys(c.strip() for c in vals.get("ALLOWED_CHAT_IDS", "").split(",") if c.strip()))
+    if not chats or not vals.get("BOT_TOKEN"):
+        raise ValueError("Telegram recipient configuration is incomplete")
+    return vals["BOT_TOKEN"], chats
 
 
 def send(text, done):
@@ -178,6 +181,13 @@ def main():
         seen = None
     if forced:
         new = [number(a) for a in forced]
+        if None in new:
+            raise ValueError("invalid mf-N argument")
+        if seen is None:
+            seen = set(published) - set(new)
+            if not dry:
+                # A failed first delivery must still be pending on the next scheduled run.
+                save_state({"seen": sorted(seen)})
     elif seen is None:
         # First run: what is already out is not news.
         if not dry:
