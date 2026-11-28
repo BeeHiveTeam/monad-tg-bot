@@ -2,7 +2,7 @@
 
 A tiny, dependency-free Telegram bot for monitoring a [Monad](https://monad.xyz) node:
 push alerts on incidents + on-demand status commands. Pure Python stdlib
-(`urllib`/`json`/`subprocess`), one file, runs as a systemd service.
+(`urllib`/`json`/`subprocess`), runs as a systemd service.
 
 Companion to [monad-tools](https://github.com/BeeHiveTeam/monad-tools) and
 [monad-grafana](https://github.com/BeeHiveTeam/monad-grafana).
@@ -26,7 +26,7 @@ Unattended, or on a box with no terminal:
 BOT_TOKEN=... ALLOWED_CHAT_IDS=123456 [INSTALL_SERVICE=1] bash install.sh
 ```
 
-Install elsewhere with `MONAD_BOT_DIR=/path`.
+Install elsewhere with `MONAD_BOT_DIR=/path`. The generated service reads its config and stores state and the validator cache there. Set the same variable when starting the bot manually.
 
 ## Features
 
@@ -47,10 +47,10 @@ Install elsewhere with `MONAD_BOT_DIR=/path`.
 | `/waltrace` | watchdog auto-restart count, recent flood, last action |
 | `/node` | node version, uptime, peer count |
 | `/validator` | Registry ID, total stake delegated to the validator, commission and active-set status |
-
-The monitor loop also reports changes in total stake, commission, active-set membership and registration.
 | `/id` | reply with your chat id (for first-time setup) |
 | `/help` | command list |
+
+The monitor loop also reports changes in total stake, commission, active-set membership and registration.
 
 Every reply and alert comes with inline buttons for the same commands — tap instead of typing.
 
@@ -81,11 +81,12 @@ The bot runs as **root** because it reads systemd state, the journal, and the
 root-owned watchdog log. It performs **read-only** monitoring — it does not
 restart or modify the node.
 
-## Install
+## Manual installation from a checkout
 
 ```bash
 sudo mkdir -p /opt/monad-tg-bot
-sudo install -m 0755 bot.py            /opt/monad-tg-bot/bot.py
+sudo install -m 0755 bot.py /opt/monad-tg-bot/
+sudo install -m 0644 validator_feed.py /opt/monad-tg-bot/
 sudo install -m 0644 monad-tg-bot.service /etc/systemd/system/monad-tg-bot.service
 sudo install -m 0600 config.env.example /opt/monad-tg-bot/config.env   # then edit
 

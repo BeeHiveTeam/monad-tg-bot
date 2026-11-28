@@ -1,4 +1,5 @@
 """Offline checks for the validator lookup, notifications and stall watchdog."""
+import io
 import importlib.util
 import json
 import os
@@ -36,8 +37,49 @@ class Monitoring(unittest.TestCase):
                     self.assertEqual(json.loads(state.read_text()), {"queue": [42]})
                     self.assertEqual(list(Path(directory).iterdir()), [state])
 
+    def test_custom_install_directory_and_config_overrides(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config.env").write_text("BOT_TOKEN=test-only\n")
+            override = root / "other-config"
+            override.write_text("BOT_TOKEN=other-test-value\n")
+            for overrides in ({}, {"MONAD_TG_BOT_CONFIG": str(override), "MONAD_TG_BOT_STATE": str(root / "other-state"),
+                                   "VAL_CACHE": str(root / "other-validator")}):
+                with self.subTest(overrides=overrides), patch.dict(os.environ, {"MONAD_BOT_DIR": directory,
+                        "PREFER_IPV4": "0", **overrides}, clear=True), patch("subprocess.run"):
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    self.assertEqual(module.TOKEN, "other-test-value" if overrides else "test-only")
+                    self.assertEqual(module.STATE_PATH, overrides.get("MONAD_TG_BOT_STATE", str(root / "state.json")))
+                    self.assertEqual(module.VAL_CACHE, overrides.get("VAL_CACHE", str(root / "validator.json")))
+
+    def test_malformed_prometheus_response_cannot_clear_firing_alerts(self):
+        valid = {"state": "firing", "labels": {"alertname": "HighLag", "severity": "critical"},
+                 "annotations": {"summary": "slow"}}
+        def read(data):
+            response = io.BytesIO(json.dumps(data).encode())
+            with patch.object(bot.urllib.request, "urlopen", return_value=response):
+                return bot.prometheus_alerts()
+        for data in (None, [], {}, {"alerts": None}, {"alerts": [valid, {}]},
+                     {"alerts": [{**valid, "labels": []}]}, {"alerts": [{**valid, "annotations": 3}]}):
+            with self.subTest(data=data):
+                self.assertIsNone(read({"status": "success", "data": data}))
+        self.assertEqual(read({"status": "success", "data": {"alerts": []}}), [])
+        self.assertEqual(read({"status": "success", "data": {"alerts": [valid]}}), [("HighLag", "critical", "slow")])
+
+    def test_language_and_offset_saved_together_after_poll(self):
+        updates = {"ok": True, "result": [{"update_id": 42, "message": {"chat": {"id": 1}, "text": "/lang"}}]}
+        with tempfile.TemporaryDirectory() as directory, patch.object(bot, "TOKEN", "fixture"), \
+                patch.object(bot, "ALLOWED", {"1"}), patch.object(bot, "_lang", "en"), \
+                patch.object(bot, "STATE_PATH", str(Path(directory) / "state.json")), \
+                patch.object(bot, "tg", side_effect=[updates, StopIteration]), patch.object(bot, "send"), \
+                patch.object(bot, "broadcast"), patch.object(bot, "monitor"):
+            bot.save_state({"lang": "en", "pending_alerts": ["fixture"]})
+            with self.assertRaises(StopIteration):
+                bot.main()
+            self.assertEqual(bot.load_state(), {"lang": "ru", "pending_alerts": ["fixture"], "offset": 43})
+
     def test_transport_error_logs_only_type(self):
-        import io
         log = io.StringIO()
         with patch.object(bot.urllib.request, "urlopen", side_effect=OSError("private test detail")), \
                 patch.object(bot.sys, "stderr", log):
@@ -87,6 +129,23 @@ class Monitoring(unittest.TestCase):
             bot.retry_pending(st)
         self.assertEqual(send.call_count, 1)
         self.assertEqual(st["pending_alerts"], [])
+
+    def test_waltrace_command_shows_flood_count_without_watchdog_logs(self):
+        with patch.object(bot, "WATCHDOG_LOGS", []), patch.object(bot, "waltrace_count", return_value=0), \
+                patch.object(bot, "watchdog_restart_count", return_value=None), \
+                patch.object(bot, "last_watchdog_action", return_value=None), \
+                patch.object(bot, "watchdog_action_age", return_value=None), \
+                patch.object(bot, "watchdog_needs_attention", return_value=None):
+            self.assertIn(bot.tr("wd_flood") % 0, bot.fmt_waltrace())
+
+    def test_waltrace_count_distinguishes_empty_log_from_failed_journal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Path(directory) / "journalctl"
+            journal.touch(mode=0o700)
+            with patch.dict(os.environ, {"PATH": directory + ":" + os.environ["PATH"]}):
+                for body, count in (("echo 'no match'", 0), ("echo 'waltrace thread stopped'", 1), ("exit 1", None)):
+                    journal.write_text("#!/bin/sh\n" + body + "\n")
+                    self.assertEqual(bot.waltrace_count(), count)
 
     def test_timeout_stops_pipeline(self):
         with tempfile.TemporaryDirectory() as tmp:

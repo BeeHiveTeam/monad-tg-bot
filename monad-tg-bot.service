@@ -6,6 +6,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
+WorkingDirectory=/opt/monad-tg-bot
+Environment=MONAD_BOT_DIR=/opt/monad-tg-bot
 ExecStart=/usr/bin/python3 /opt/monad-tg-bot/bot.py
 Restart=always
 RestartSec=10

@@ -32,8 +32,9 @@ if os.environ.get("PREFER_IPV4", "1") != "0":
 
 # Пути переопределяемы окружением: иначе бота нельзя ни прогнать на тестовой конфигурации,
 # ни поставить в раскладку, отличную от нашей. Умолчания прежние.
-CFG_PATH   = os.environ.get("MONAD_TG_BOT_CONFIG", "/opt/monad-tg-bot/config.env")
-STATE_PATH = os.environ.get("MONAD_TG_BOT_STATE", "/opt/monad-tg-bot/state.json")
+BOT_DIR = os.environ.get("MONAD_BOT_DIR", "/opt/monad-tg-bot")
+CFG_PATH = os.environ.get("MONAD_TG_BOT_CONFIG", os.path.join(BOT_DIR, "config.env"))
+STATE_PATH = os.environ.get("MONAD_TG_BOT_STATE", os.path.join(BOT_DIR, "state.json"))
 # Логи watchdog-ов. Исторически бот знал только про waltrace-watchdog, но баг waltrace
 # починен апстримом в monad 0.15.2, и этот watchdog снят с cron — его лог заморожен навсегда.
 # Живой сейчас monad-stall-watchdog (зависание консенсуса, урок инцидента 2026-07-19), и его
@@ -367,7 +368,7 @@ def sh_try(cmd, timeout=10):
     а journalctl/grep оставались осиротевшими и жгли IO рядом с нодой.
     """
     try:
-        with subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        with subprocess.Popen(cmd, shell=isinstance(cmd, str), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               text=True, start_new_session=True) as proc:
             try:
                 out, _ = proc.communicate(timeout=timeout)
@@ -516,18 +517,29 @@ def prometheus_alerts():
             d = json.load(r)
     except Exception:
         return None
-    if d.get("status") != "success":
+    if not isinstance(d, dict) or d.get("status") != "success" or not isinstance(d.get("data"), dict):
+        return None
+    alerts = d["data"].get("alerts")
+    if not isinstance(alerts, list):
         return None
     out = []
-    for a in d.get("data", {}).get("alerts", []):
-        if a.get("state") != "firing":
+    for a in alerts:
+        if not isinstance(a, dict) or a.get("state") not in ("pending", "firing"):
+            return None
+        if a["state"] != "firing":
             continue
-        name = (a.get("labels") or {}).get("alertname", "?")
+        labels = a.get("labels")
+        annotations = a.get("annotations", {})
+        if (not isinstance(labels, dict) or not isinstance(annotations, dict)
+                or not all(isinstance(value, str) for value in (*labels.values(), *annotations.values()))
+                or not labels.get("alertname")):
+            return None
+        name = labels["alertname"]
         if name in PROM_SKIP_ALERTS:
             continue
-        sev = (a.get("labels") or {}).get("severity", "")
-        summ = (a.get("annotations") or {}).get("summary", "")
-        lbl = (a.get("labels") or {}).get("service") or (a.get("labels") or {}).get("mountpoint") or ""
+        sev = labels.get("severity", "")
+        summ = annotations.get("summary", "")
+        lbl = labels.get("service") or labels.get("mountpoint") or ""
         key = name + (":" + lbl if lbl else "")
         out.append((key, sev, summ))
     return out
@@ -676,7 +688,7 @@ GET_VALIDATOR_SEL = "0x2b6d639a"
 # есть у ноды. Поэтому два разных источника, а не один.
 OTEL_METRICS = CFG.get("OTEL_METRICS", os.environ.get("OTEL_METRICS", "http://127.0.0.1:8889/metrics"))
 NODE_METRICS = CFG.get("NODE_METRICS", os.environ.get("NODE_METRICS", "http://127.0.0.1:9143/metrics"))
-VAL_CACHE = CFG.get("VAL_CACHE", os.environ.get("VAL_CACHE", "/opt/monad-tg-bot/validator.json"))
+VAL_CACHE = CFG.get("VAL_CACHE", os.environ.get("VAL_CACHE", os.path.join(BOT_DIR, "validator.json")))
 VAL_SCAN_BUDGET = int(CFG.get("VAL_SCAN_BUDGET", "400"))
 
 
@@ -968,6 +980,14 @@ def fmt_disk():
     return tr("dk_body") % (
         "—" if d["pct"] is None else tr("dk_used") % (d["pct"], d["avail_gb"]), top)
 
+def waltrace_count():
+    # Scan the journal as a stream. A failed journal read is unknown, a successful empty scan is zero.
+    pipeline = ("journalctl -u monad-bft --since '5 min ago' --no-pager "
+                "| awk '/waltrace thread stopped/{n++} END{print n+0}'")
+    ok, count = sh_try(["bash", "-o", "pipefail", "-c", pipeline], timeout=45)
+    return int(count) if ok and count.isdigit() else None
+
+
 def fmt_waltrace():
     cnt = watchdog_restart_count()
     last = last_watchdog_action() or tr("wd_none")
@@ -988,8 +1008,9 @@ def fmt_waltrace():
     L.append(tr("wd_total") % (tr("na") if cnt is None else cnt))
     # Флуд waltrace оставлен как диагностика на случай регрессии: баг починен в 0.15.2
     # (cleanup-скрипт больше не удаляет wal_* из-под потока), сейчас должен быть 0.
+    count = waltrace_count()
     L.append(tr("wd_flood")
-             % sh("journalctl -u monad-bft --since '5 min ago' --no-pager 2>/dev/null | grep -c 'waltrace thread stopped'"))
+             % (tr("na") if count is None else count))
     need = watchdog_needs_attention()
     if need:
         L.append(tr("wd_need") % need)
@@ -1155,10 +1176,8 @@ def monitor(st):
     # человек сам спросит. 2026-07-31 регрессия на 0.15.2 (сообщение «waltrace thread stopped»,
     # ~220 строк/с) шла 4.5 часа, и ни один канал о ней не сообщил: правила в Prometheus нет,
     # метрики нет, в monitor() счётчик не заглядывал. Пассивный индикатор — не мониторинг.
-    ok_wt, wt = sh_try("journalctl -u monad-bft --since '5 min ago' --no-pager 2>/dev/null "
-                       "| grep -c 'waltrace thread stopped'", timeout=45)
-    if ok_wt and wt.isdigit():
-        _n = int(wt)
+    _n = waltrace_count()
+    if _n is not None:
         flooding = _n >= WALTRACE_FLOOD_5MIN
         if flooding and not st.get("waltrace_flood"):
             # a_flood carries the %d, a_flood2 is the explanation appended to it.
@@ -1272,7 +1291,6 @@ def dispatch(cid, cmd):
         # earlier messages, so a bare confirmation looks like nothing changed.
         order = ["en", "ru", "de"]
         _lang = order[(order.index(_lang) + 1) % len(order)] if _lang in order else "en"
-        st = load_state(); st["lang"] = _lang; save_state(st)
         send(cid, tr("m_lang") + "\n\n" + tr("help") % HOST, kb=True)
     else: send(cid, tr("m_unknown"), kb=True)
 
@@ -1357,6 +1375,7 @@ def main():
                     try: handle_callback(cb)
                     except Exception as e:
                         sys.stderr.write("callback error: %s\n" % e)
+            st["lang"] = _lang
             save_state(st)
             net_fail = 0
         elif upd is not None:

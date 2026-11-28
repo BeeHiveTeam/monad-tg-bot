@@ -58,7 +58,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 # This bot is only useful on the node itself — say so rather than installing a blind watcher.
-if ! systemctl list-unit-files 2>/dev/null | grep -q '^monad-bft'; then
+if ! systemctl list-unit-files --no-legend 'monad-bft.service' 2>/dev/null | grep '^monad-bft\.service[[:space:]]' > /dev/null; then
   warn "No monad-bft service found on this machine."
   warn "This bot reads unit state and the local RPC — it is meant to run ON the node."
   a=$(ask "Continue anyway? [y/N]: " "n")
@@ -70,17 +70,18 @@ fi
 HAVE_SYSTEMD=0
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then HAVE_SYSTEMD=1; fi
 
-# DEST reaches `chown -R` as root, so validate before anything touches the filesystem. An
-# unset variable, a relative path or a system directory would otherwise recurse over it.
+# Installation creates files and assigns the working directory to the service user.
+# Validate the resolved destination before writing anything.
 case "$DEST" in
   /*) ;;
   *) die "MONAD_BOT_DIR must be an absolute path (got: $DEST)" ;;
 esac
+DEST=$(realpath -m -- "$DEST") || die "Could not resolve the install directory."
 case "$DEST" in
   *[!A-Za-z0-9/._-]*) die "MONAD_BOT_DIR must not contain spaces or shell metacharacters (got: $DEST)" ;;
 esac
 case "$DEST" in
-  / | /etc | /etc/* | /usr | /usr/* | /var | /var/* | /bin | /bin/* | /sbin | /sbin/* | /lib | /lib/* | /boot | /boot/* | /dev | /dev/* | /proc | /proc/* | /sys | /sys/*)
+  / | /opt | /home | /root | /tmp | /etc | /etc/* | /usr | /usr/* | /var | /var/* | /bin | /bin/* | /sbin | /sbin/* | /lib | /lib/* | /boot | /boot/* | /dev | /dev/* | /proc | /proc/* | /sys | /sys/*)
     die "Refusing to install into a system directory: $DEST" ;;
 esac
 
@@ -105,16 +106,6 @@ python3 -m py_compile "$TMP/bot.py" "$TMP/validator_feed.py" || die "Downloaded 
 python3 -m py_compile "$TMP/mf-announce-watch" || die "Downloaded mf-announce-watch does not compile — not installing it."
 bash -n "$TMP/monad-node-role" && bash -n "$TMP/monad-stall-watchdog" || die "Invalid role or watchdog script"
 ok "Prepared bot and monitoring scripts"
-
-$SUDO mkdir -p "$DEST"
-$SUDO install -m 644 "$TMP/validator_feed.py" "$DEST/validator_feed.py"
-$SUDO cp "$TMP/bot.py" "$DEST/bot.py"
-$SUDO cp "$TMP/config.env.example" "$DEST/config.env.example"
-$SUDO install -m 755 "$TMP/monad-node-role" "$DEST/monad-node-role"
-$SUDO cp "$TMP/monad-stall-watchdog" "$DEST/monad-stall-watchdog"
-$SUDO chmod +x "$DEST/monad-stall-watchdog"
-$SUDO cp "$TMP/mf-announce-watch" "$DEST/mf-announce-watch"
-$SUDO chmod +x "$DEST/mf-announce-watch"
 
 # ── config ───────────────────────────────────────────────────────────────────
 CFG="$DEST/config.env"
@@ -183,6 +174,17 @@ print(",".join(str(i) for i in ids))' || true)
   } >> "$TMPCFG"
   # Carry over the tunables from the shipped example so the file is self-documenting.
   grep -E '^#|^(CHECK_INTERVAL|DISK_WARN_PCT|SYNC_LAG_WARN_SEC)=' "$TMP/config.env.example" >> "$TMPCFG" 2>/dev/null || true
+fi
+
+$SUDO mkdir -p "$DEST"
+$SUDO install -m 644 "$TMP/validator_feed.py" "$DEST/validator_feed.py"
+$SUDO install -m 755 "$TMP/bot.py" "$DEST/bot.py"
+$SUDO install -m 644 "$TMP/config.env.example" "$DEST/config.env.example"
+$SUDO install -m 755 "$TMP/monad-node-role" "$DEST/monad-node-role"
+$SUDO install -m 755 "$TMP/monad-stall-watchdog" "$DEST/monad-stall-watchdog"
+$SUDO install -m 755 "$TMP/mf-announce-watch" "$DEST/mf-announce-watch"
+
+if [ "$WRITE_CFG" -eq 1 ]; then
   $SUDO install -m 600 "$TMPCFG" "$CFG"
   ok "Wrote $CFG (mode 600)"
 fi
@@ -203,22 +205,17 @@ if [ "$HAVE_SYSTEMD" -eq 1 ]; then
 fi
 
 if [ "$HAVE_SYSTEMD" -eq 1 ]; then
-  # The unit hardens itself with PrivateTmp/ProtectHome, which hide /tmp and /home inside its
-  # namespace — installing there crash-loops with 226/NAMESPACE. Relax only what is needed.
-  EXTRA_SED=""
-  case "$DEST" in
-    /tmp/*|/var/tmp/*) EXTRA_SED="-e s|^PrivateTmp=.*|PrivateTmp=false|" ;;
-    /home/*|/root/*)   EXTRA_SED="-e s|^ProtectHome=.*|ProtectHome=false|" ;;
-  esac
-  [ -n "$EXTRA_SED" ] && warn "Relaxing unit sandboxing so $DEST is visible to the service."
-
   RUN_USER="${SUDO_USER:-$(id -un)}"
-  $SUDO chown -R "$RUN_USER" "$DEST"
+  $SUDO chown -h "$RUN_USER" "$DEST" "$CFG"
+  for runtime_file in state.json validator.json; do
+    if $SUDO test -f "$DEST/$runtime_file"; then
+      $SUDO chown -h "$RUN_USER" "$DEST/$runtime_file"
+    fi
+  done
   sed -e "s|^User=.*|User=$RUN_USER|" \
       -e "s|^WorkingDirectory=.*|WorkingDirectory=$DEST|" \
       -e "s|^ExecStart=.*|ExecStart=$(command -v python3) $DEST/bot.py|" \
-      -e "s|^ReadWritePaths=.*|ReadWritePaths=$DEST|" \
-      $EXTRA_SED \
+      -e "s|^Environment=MONAD_BOT_DIR=.*|Environment=MONAD_BOT_DIR=$DEST|" \
       "$TMP/monad-tg-bot.service" > "$TMP/unit"
   UNIT="/etc/systemd/system/${SERVICE}.service"
   if $SUDO test -f "$UNIT" 2>/dev/null; then
@@ -250,7 +247,7 @@ if [ "$HAVE_SYSTEMD" -eq 1 ]; then
   say "  restart: ${B}sudo systemctl restart $SERVICE${N}"
 else
   say "Run it with:"
-  say "  ${B}cd $DEST && python3 bot.py${N}"
+  say "  ${B}${SUDO:+$SUDO env }MONAD_BOT_DIR=$DEST python3 $DEST/bot.py${N}"
 fi
 
 say ""
