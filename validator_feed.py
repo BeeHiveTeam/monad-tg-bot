@@ -57,9 +57,19 @@ def parse(doc, network, secp, now, previous):
     if (not isinstance(doc, dict) or doc.get("network") != network
             or str(doc.get("chain_id")) != NETWORKS[network]):
         raise FeedError("invalid")
-    pub, fetched = doc.get("published_at_epoch"), doc.get("fetched_at_epoch")
-    if not all(type(v) is int and 0 < v <= now + 60 for v in (pub, fetched)) or fetched > pub:
+    timestamps = set()
+    for pub_key, source_key in (("published_at_epoch", "fetched_at_epoch"),
+                                ("published_at_ts", "generated_at_ts")):
+        if pub_key not in doc and source_key not in doc:
+            continue
+        pub, fetched = doc.get(pub_key), doc.get(source_key)
+        if not all(type(v) is int and 0 < v <= now + 60 for v in (pub, fetched)) or fetched > pub:
+            raise FeedError("invalid")
+        timestamps.add((pub, fetched))
+    # During a schema transition, both complete pairs must describe the same snapshot.
+    if len(timestamps) != 1:
         raise FeedError("invalid")
+    pub, fetched = timestamps.pop()
     if now - fetched > MAX_AGE:
         raise FeedError("stale")
     if previous and (pub < previous["published"] or fetched < previous["fetched"]):

@@ -41,6 +41,55 @@ class FeedTests(unittest.TestCase):
             self.assertEqual(feed.poll(self.st, "testnet", KEY, "ru", NOW + 299), [])
             self.assertEqual(feed.poll({}, "", "", "ru", NOW), [])
 
+    def test_equivalent_timestamp_formats(self):
+        legacy = snapshot(NOW)
+        current = dict(legacy)
+        current["published_at_ts"] = current.pop("published_at_epoch")
+        current["generated_at_ts"] = current.pop("fetched_at_epoch")
+        expected = feed.parse(legacy, "testnet", KEY, NOW, None)
+        self.assertEqual(expected["published"], NOW)
+        self.assertEqual(expected["fetched"], NOW - 1)
+        for doc in (current, {**legacy, **current}):
+            self.assertEqual(feed.parse(doc, "testnet", KEY, NOW, None), expected)
+
+    def test_invalid_stale_and_older_timestamp_pairs(self):
+        legacy = snapshot(NOW)
+        previous = feed.parse(legacy, "testnet", KEY, NOW, None)
+        base = dict(legacy)
+        del base["published_at_epoch"], base["fetched_at_epoch"]
+        valid = {"published_at_ts": NOW, "generated_at_ts": NOW - 1}
+        for fields, issue in [
+                ({}, "invalid"),
+                ({"published_at_ts": NOW}, "invalid"),
+                ({"generated_at_ts": NOW - 1, "published_at_epoch": NOW}, "invalid"),
+                ({**valid, "published_at_epoch": NOW - 2, "fetched_at_epoch": NOW - 3}, "invalid"),
+                ({**valid, "generated_at_ts": None}, "invalid"),
+                ({**valid, "generated_at_ts": True}, "invalid"),
+                ({**valid, "published_at_ts": str(NOW)}, "invalid"),
+                ({**valid, "published_at_ts": NOW + 61}, "invalid"),
+                ({**valid, "generated_at_ts": NOW + 1}, "invalid"),
+                ({**valid, "generated_at_ts": NOW - feed.MAX_AGE - 1}, "stale"),
+                ({**valid, "published_at_ts": NOW - 1}, "older"),
+                ({**valid, "generated_at_ts": NOW - 2}, "older")]:
+            with self.subTest(fields=fields), self.assertRaisesRegex(feed.FeedError, issue):
+                feed.parse({**base, **fields}, "testnet", KEY, NOW, previous)
+
+    def test_persisted_alert_clears_once_on_new_format_and_legacy_can_follow(self):
+        self.tick(snapshot(NOW))
+        self.tick({})
+        self.assertIn("некорректный снимок", self.tick({})[0])
+        self.st = json.loads(json.dumps(self.st))
+        doc = snapshot(self.now)
+        doc["published_at_ts"] = doc.pop("published_at_epoch")
+        doc["generated_at_ts"] = doc.pop("fetched_at_epoch")
+        self.assertEqual(self.tick(doc), ["✅ MonadInfra · testnet · внешние данные: снова доступны"])
+        state = self.st["validator_feed"]
+        self.assertNotIn("issue", state)
+        self.assertEqual(state["failures"], 0)
+        self.assertEqual(state["row"]["fetched"], doc["generated_at_ts"])
+        self.assertEqual(self.tick(doc), [])
+        self.assertEqual(self.tick(snapshot(self.now)), [])
+
     def test_compliance_transitions_including_changed_reasons_and_recovery(self):
         self.assertEqual(self.tick(snapshot(NOW)), [])
         for status, codes, expected in [
