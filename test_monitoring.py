@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
 
 
@@ -108,6 +109,61 @@ class Monitoring(unittest.TestCase):
                 self.assertEqual(bot.validator_lookup()[0], "unknown")
                 save.assert_not_called()
 
+    @contextmanager
+    def registry(self, target):
+        state = {"top": 450, "target": target, "missing": None, "secp": "key"}
+        def record(vid):
+            if vid == state["missing"]:
+                return None
+            return vid if vid <= state["top"] else 0
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as mocks:
+            mocks.enter_context(patch.object(bot, "VAL_CACHE", str(Path(directory) / "cache.json")))
+            mocks.enter_context(patch.object(bot, "VAL_SCAN_BUDGET", 400))
+            mocks.enter_context(patch.object(bot, "node_secp", side_effect=lambda: (state["secp"], None)))
+            mocks.enter_context(patch.object(bot, "_get_validator", side_effect=record))
+            mocks.enter_context(patch.object(bot, "_registered", side_effect=bool))
+            mocks.enter_context(patch.object(bot, "_val_secp", side_effect=lambda v: "key" if v == state["target"] else "other"))
+            mocks.enter_context(patch.object(bot, "_describe", side_effect=lambda vid, h: {"id": vid}))
+            yield state
+
+    def test_registry_resumes_after_budget_and_mid_scan_rpc_outage(self):
+        with self.registry(1) as state:
+            self.assertEqual(bot.validator_lookup()[1]["scanned"], 400)
+            cursor = bot._cache_read()["next_id"]
+            self.assertGreater(cursor, 4)
+            state["missing"] = cursor - 3
+            self.assertEqual(bot.validator_lookup(), ("unknown", {"why": "rpc"}))
+            self.assertEqual(bot._cache_read()["next_id"], state["missing"])
+            state["missing"] = None
+            self.assertEqual(bot.validator_lookup(), ("validator", {"id": 1}))
+            self.assertEqual(bot.validator_lookup(), ("validator", {"id": 1}))
+
+    def test_registry_checks_new_ids_before_reporting_absence(self):
+        with self.registry(None) as state:
+            self.assertEqual(bot.validator_lookup()[0], "unknown")
+            state.update(top=451, target=451)
+            self.assertEqual(bot.validator_lookup()[0], "unknown")
+            self.assertEqual(bot.validator_lookup(), ("validator", {"id": 451}))
+
+    def test_registry_resets_progress_on_key_change_and_shrink(self):
+        with self.registry(None) as state:
+            self.assertEqual(bot.validator_lookup()[0], "unknown")
+            state.update(top=2, target=1)
+            self.assertEqual(bot.validator_lookup()[0], "unknown")
+            self.assertEqual(bot.validator_lookup(), ("validator", {"id": 1}))
+            state.update(top=450, target=450)
+            bot._cache_write({"secp": "old-key", "top": 0, "scan_top": 450, "next_id": 2})
+            self.assertEqual(bot.validator_lookup(), ("validator", {"id": 450}))
+
+    def test_registry_finishes_negative_scan_and_accepts_legacy_cache(self):
+        with self.registry(None) as state:
+            self.assertEqual(bot.validator_lookup()[0], "unknown")
+            self.assertEqual(bot.validator_lookup()[0], "unknown")
+            self.assertEqual(bot.validator_lookup(), ("none", {"top": 450}))
+            self.assertEqual(bot._cache_read(), {"secp": "key", "id": None, "top": 450})
+            state.update(top=451, target=451)
+            self.assertEqual(bot.validator_lookup(), ("validator", {"id": 451}))
+
     def test_malformed_validator_record(self):
         for reply in ("0x" + "z"*768, "0x" + f"{1:064x}" + "0"*704):
             with self.subTest(reply=reply[:8]), patch.object(bot, "rpc", return_value=reply):
@@ -129,6 +185,30 @@ class Monitoring(unittest.TestCase):
             bot.retry_pending(st)
         self.assertEqual(send.call_count, 1)
         self.assertEqual(st["pending_alerts"], [])
+
+    def test_retry_keeps_fifo_and_gives_another_chat_a_turn(self):
+        now = time.time()
+        st = {"pending_alerts": [{"cid": cid, "text": str(i), "ts": now}
+                                 for i, cid in enumerate(["A"] * 20 + ["B"])]}
+        with patch.object(bot, "ALLOWED", {"A", "B"}), \
+                patch.object(bot, "send", side_effect=lambda cid, *a, **kw: cid == "B") as send:
+            bot.retry_pending(st)
+            self.assertEqual([c.args[0] for c in send.call_args_list], ["A", "B"])
+        with patch.object(bot, "ALLOWED", {"A", "B"}), patch.object(bot, "send", return_value=True) as send:
+            bot.retry_pending(st)
+            self.assertEqual([c.args[1] for c in send.call_args_list],
+                             [bot.tr("a_repeat") + str(i) for i in range(20)])
+            self.assertEqual(st["pending_alerts"], [])
+
+    def test_retry_rotates_more_chats_than_one_tick_can_service(self):
+        ids = [str(i) for i in range(23)]
+        st = {"pending_alerts": [{"cid": cid, "text": "test", "ts": time.time()} for cid in ids]}
+        with patch.object(bot, "ALLOWED", set(ids)), patch.object(bot, "send", return_value=False) as send:
+            bot.retry_pending(st)
+            self.assertEqual([c.args[0] for c in send.call_args_list], ids[:20])
+            send.reset_mock()
+            bot.retry_pending(st)
+            self.assertEqual([c.args[0] for c in send.call_args_list[:3]], ids[20:])
 
     def test_waltrace_command_shows_flood_count_without_watchdog_logs(self):
         with patch.object(bot, "WATCHDOG_LOGS", []), patch.object(bot, "waltrace_count", return_value=0), \

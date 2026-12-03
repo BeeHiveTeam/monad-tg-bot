@@ -10,6 +10,7 @@ Config: /opt/monad-tg-bot/config.env   State: /opt/monad-tg-bot/state.json
 Runs as root (needs systemctl/journalctl/df and the root-owned watchdog log).
 """
 import validator_feed
+from collections import deque
 
 import calendar, json, math, os, re, signal, ssl, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 
@@ -330,22 +331,28 @@ def retry_pending(st):
         if (isinstance(a.get("text"), str) and type(ts) in (int, float)
                 and now - PENDING_TTL_SEC <= ts <= now):
             pend.append(a)
-    pend = pend[-PENDING_MAX:]
-    if not pend:
-        st["pending_alerts"] = []
-        return
-    left = []
-    for a in pend[:20]:
-        if send(a["cid"], tr("a_repeat") + a["text"], kb=True):
+    if len(pend) > PENDING_MAX:
+        # Retry order can differ from creation order. Evict the oldest by timestamp.
+        pend = sorted(pend, key=lambda a: a["ts"])[-PENDING_MAX:] if PENDING_MAX > 0 else []
+    by_chat = {}
+    for alert in pend:
+        by_chat.setdefault(alert["cid"], deque()).append(alert)
+    turns = deque(by_chat)
+    blocked = []
+    for _ in range(20):
+        if not turns:
+            break
+        cid = turns.popleft()
+        messages = by_chat[cid]
+        if send(cid, tr("a_repeat") + messages[0]["text"], kb=True):
+            messages.popleft()
             sys.stderr.write("queued alert delivered\n")
+            if messages:
+                turns.append(cid)
         else:
-            left.append(a)
-    # Cap + TTL: очередь не ограничивалась и не истекала. При долгой недоступности
-    # Telegram она росла без предела, а retry_pending() внутри monitor() пытался до 20
-    # отправок по 35с — до ~12 минут блокировки тика: не идёт long-poll (команды не
-    # отвечают) и не выполняются проверки. Старые алерты приезжали через часы без
-    # отметки времени и читались как свежая авария.
-    st["pending_alerts"] = left + pend[20:]
+            blocked.append(cid)
+    turns.extend(blocked)
+    st["pending_alerts"] = [alert for cid in turns for alert in by_chat[cid]]
 
 # ---------- shell helpers ----------
 def sh(cmd, timeout=10):
@@ -813,7 +820,8 @@ def _registry_top(spent):
 def _cache_read():
     try:
         with open(VAL_CACHE) as f:
-            return json.load(f)
+            cached = json.load(f)
+            return cached if isinstance(cached, dict) else {}
     except Exception:
         return {}
 
@@ -848,35 +856,47 @@ def validator_lookup():
         if _registered(h) and _val_secp(h) == secp:
             return "validator", _describe(cached["id"], h)
 
+    # top is the last fully checked prefix. Partial scans keep their own upper
+    # bound, so a growing registry cannot starve the remaining lower IDs.
+    if cached.get("secp") != secp or cached.get("id") is not None:
+        cached = {}
+    floor = cached.get("top", 0)
+    if type(floor) is not int or floor < 0:
+        floor = 0
+    top, next_id = cached.get("scan_top"), cached.get("next_id")
+    resumed = type(top) is int and type(next_id) is int and floor < next_id <= top
     spent = [0]
-    top = _registry_top(spent)
-    if top is None or top < 1:
-        return "unknown", {"why": "rpc"}
+    if not resumed:
+        top = _registry_top(spent)
+        if top is None or top < 1:
+            return "unknown", {"why": "rpc"}
+        if top == floor:
+            return "none", {"top": top}
+        if top < floor:
+            floor = 0
+        next_id = top
 
-    # Отрицательный ответ тоже кешируется, иначе фулл-нода обходила бы весь реестр каждую минуту
-    # (сотни eth_call в тик). Ключа нет — значит его нет НИ В ОДНОЙ существующей записи; новые
-    # записи получают номера по возрастанию, поэтому досмотреть достаточно то, что появилось
-    # после прошлой проверки. Верхнюю границу ищем делением пополам, это единицы вызовов.
-    floor = 0
-    if cached.get("secp") == secp and cached.get("id") is None:
-        seen = cached.get("top")
-        if isinstance(seen, int):
-            if top <= seen:
-                return "none", {"top": top}
-            floor = seen
-
-    for vid in range(top, floor, -1):
+    for vid in range(next_id, floor, -1):
         if spent[0] >= VAL_SCAN_BUDGET:
-            # Бюджет исчерпан — это «не досмотрели», а не «не нашли».
+            _cache_write({"secp": secp, "top": floor, "scan_top": top, "next_id": vid})
             return "unknown", {"why": "budget", "scanned": spent[0], "top": top}
         spent[0] += 1
         h = _get_validator(vid)
         if h is None:
+            if vid < next_id:
+                _cache_write({"secp": secp, "top": floor, "scan_top": top, "next_id": vid})
+            return "unknown", {"why": "rpc"}
+        if resumed and not _registered(h):
+            # The registry shrank while this cursor was parked.
+            _cache_write({})
             return "unknown", {"why": "rpc"}
         if _registered(h) and _val_secp(h) == secp:
             _cache_write({"secp": secp, "id": vid, "top": top})
             return "validator", _describe(vid, h)
     _cache_write({"secp": secp, "id": None, "top": top})
+    if resumed:
+        # Recheck the live upper bound next tick before reporting absence.
+        return "unknown", {"why": "budget", "scanned": spent[0], "top": top}
     return "none", {"top": top}
 
 

@@ -20,6 +20,10 @@ never in shell history), writes `config.env` with mode `600`, and offers to inst
 the systemd unit — rewriting `User=` and the paths for this machine. Re-running keeps an
 existing config; pass `MONAD_FORCE=1` to replace it.
 
+For the allowlist, enter the numeric IDs of the chats you control. Interactive setup can
+pair one chat by asking you to send a one-time command there and confirm its ID in the
+terminal. Unattended setup requires an explicit `ALLOWED_CHAT_IDS`.
+
 Unattended, or on a box with no terminal:
 
 ```

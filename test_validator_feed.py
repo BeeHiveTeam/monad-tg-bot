@@ -52,6 +52,18 @@ class FeedTests(unittest.TestCase):
         for doc in (current, {**legacy, **current}):
             self.assertEqual(feed.parse(doc, "testnet", KEY, NOW, None), expected)
 
+    def test_exact_future_and_staleness_boundaries(self):
+        for offset, age, error in ((60, 0, None), (61, 0, "invalid"),
+                                   (0, 1200, None), (0, 1201, "stale")):
+            doc = snapshot(NOW)
+            doc.update(published_at_epoch=NOW + offset, fetched_at_epoch=NOW - age)
+            with self.subTest(offset=offset, age=age):
+                if error:
+                    with self.assertRaisesRegex(feed.FeedError, error):
+                        feed.parse(doc, "testnet", KEY, NOW, None)
+                else:
+                    self.assertEqual(feed.parse(doc, "testnet", KEY, NOW, None)["fetched"], NOW - age)
+
     def test_invalid_stale_and_older_timestamp_pairs(self):
         legacy = snapshot(NOW)
         previous = feed.parse(legacy, "testnet", KEY, NOW, None)

@@ -144,28 +144,36 @@ if [ "$WRITE_CFG" -eq 1 ]; then
 
   say ""
   say "2. Chat ids allowed to talk to the bot, comma-separated."
-  say "   ${Y}Do not know yours?${N} Message the bot once, then press Enter to detect it."
+  say "   Enter only IDs you control. For one chat you can pair it from this terminal."
   CHATS="$ENV_CHATS"
-  [ -n "$CHATS" ] || CHATS=$(ask "   chat ids (Enter to detect): ")
+  [ -n "$CHATS" ] || CHATS=$(ask "   chat ids (Enter to pair one chat): ")
   if [ -z "$CHATS" ]; then
-    say "   asking Telegram…"
+    [ "$HAVE_TTY" -eq 1 ] || die "Set ALLOWED_CHAT_IDS for unattended setup."
+    PAIR_COMMAND="/pair_$(python3 -c 'import secrets; print(secrets.token_hex(12))')"
+    printf '   Send %s to this bot from your intended chat.\n' "$PAIR_COMMAND" > /dev/tty
+    ask "   Press Enter after sending it: " >/dev/null
     # Not in argv: /proc/PID/cmdline is world-readable and `ps` would show the token.
     CHATS=$(printf 'url = "https://api.telegram.org/bot%s/getUpdates"\n' "$TOKEN" \
       | curl -fsS --config - 2>/dev/null \
       | python3 -c '
 import json,sys
-try: d=json.load(sys.stdin)
-except Exception: sys.exit(0)
-if not d.get("ok"): sys.exit(0)
-ids=[]
-for u in d.get("result", []):
-    m = u.get("message") or u.get("channel_post") or {}
-    c = (m.get("chat") or {}).get("id")
-    if c is not None and c not in ids: ids.append(c)
-print(",".join(str(i) for i in ids))' || true)
-    if [ -n "$CHATS" ]; then ok "   detected: $CHATS"
-    else die "Could not detect a chat id. Message the bot first, then re-run."; fi
+reply = json.load(sys.stdin)
+ids = set()
+for update in reply.get("result", []) if reply.get("ok") else []:
+    message = update.get("message") or update.get("channel_post") or {}
+    chat = message.get("chat", {}).get("id")
+    if message.get("text") == sys.argv[1] and type(chat) is int and chat:
+        ids.add(chat)
+if len(ids) == 1:
+    print(ids.pop())' "$PAIR_COMMAND") || die "Could not verify pairing with Telegram. Re-run or enter your chat ID."
+    [ -n "$CHATS" ] || die "Pairing must match exactly one chat. Re-run or enter your chat ID."
+    case "$(ask "   Authorize chat $CHATS? [y/N]: " "n")" in
+      y|Y|yes) ;; *) die "Chat was not authorized." ;;
+    esac
   fi
+  [[ "$CHATS" != *$'\n'* && "$CHATS" != *$'\r'* &&
+     "$CHATS" =~ ^[[:blank:]]*-?[1-9][0-9]*[[:blank:]]*(,[[:blank:]]*-?[1-9][0-9]*[[:blank:]]*)*$ ]] \
+    || die "Enter numeric Telegram chat IDs separated by commas."
 
   TMPCFG="$TMP/config.env"; (umask 077; : > "$TMPCFG")
   {

@@ -1,7 +1,13 @@
 """Run the documented installer against a temporary destination and fake downloads."""
 from pathlib import Path
+import json
+import os
+import pty
+import re
+import select
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -60,3 +66,66 @@ class Installer(unittest.TestCase):
         self.assertNotEqual(self.install(BOT_TOKEN="").returncode, 0)
         self.assertEqual(list(self.dest.iterdir()), [code])
         self.assertEqual(code.read_text(), "# existing")
+
+    def test_unattended_requires_explicit_numeric_recipients(self):
+        for ids in ("", "123,invalid", "123,", "123\n456"):
+            with self.subTest(ids=ids):
+                self.assertNotEqual(self.install(ALLOWED_CHAT_IDS=ids).returncode, 0)
+                self.assertFalse((self.dest / "config.env").exists())
+        self.assertEqual(self.install(ALLOWED_CHAT_IDS="123, -456").returncode, 0)
+        self.assertIn("ALLOWED_CHAT_IDS=123, -456\n", (self.dest / "config.env").read_text())
+
+    def paired_install(self, matching_ids, confirm):
+        updates = self.root / "updates.json"
+        self.stub("curl", 'cat >/dev/null\ncat "$UPDATES_FILE"')
+        pid, terminal = pty.fork()
+        if pid == 0:
+            env = {**self.env, "ALLOWED_CHAT_IDS": "", "UPDATES_FILE": str(updates)}
+            os.execve("/bin/bash", ["bash", str(ROOT / "install.sh")], env)
+        transcript = b""
+        def until(marker):
+            nonlocal transcript
+            deadline = time.monotonic() + 5
+            while marker not in transcript:
+                timeout = deadline - time.monotonic()
+                self.assertGreater(timeout, 0, transcript)
+                self.assertTrue(select.select([terminal], [], [], timeout)[0], transcript)
+                transcript += os.read(terminal, 4096)
+        try:
+            until(b"Enter to pair one chat")
+            os.write(terminal, b"\n")
+            until(b"Press Enter after sending")
+            command = re.search(rb"/pair_[0-9a-f]{24}", transcript).group().decode()
+            messages = [(999, "/start")] + [(cid, command) for cid in matching_ids]
+            updates.write_text(json.dumps({"ok": True, "result": [
+                {"message": {"chat": {"id": cid}, "text": msg}} for cid, msg in messages]}))
+            os.write(terminal, b"\n")
+            if len(set(matching_ids)) == 1:
+                until(b"Authorize chat")
+                os.write(terminal, b"y\n" if confirm else b"\n")
+                if confirm and Path("/run/systemd/system").is_dir():
+                    until(b"Install as a systemd service")
+                    os.write(terminal, b"n\n")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                child, status = os.waitpid(pid, os.WNOHANG)
+                if child:
+                    pid = None
+                    return os.WEXITSTATUS(status) if os.WIFEXITED(status) else -1
+                time.sleep(0.02)
+            self.fail("installer did not exit")
+        finally:
+            os.close(terminal)
+            if pid is not None:
+                os.kill(pid, 9)
+                os.waitpid(pid, 0)
+
+    def test_pairing_requires_one_matching_chat_and_confirmation(self):
+        for ids in ([], [123, 456], [123]):
+            with self.subTest(ids=ids):
+                self.assertNotEqual(self.paired_install(ids, confirm=False), 0)
+                self.assertFalse((self.dest / "config.env").exists())
+        self.assertEqual(self.paired_install([-456, -456], confirm=True), 0)
+        chats = [line for line in (self.dest / "config.env").read_text().splitlines()
+                 if line.startswith("ALLOWED_CHAT_IDS=")]
+        self.assertEqual(chats, ["ALLOWED_CHAT_IDS=-456"])
