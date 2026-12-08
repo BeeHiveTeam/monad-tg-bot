@@ -32,6 +32,13 @@ BOT_TOKEN=... ALLOWED_CHAT_IDS=123456 [INSTALL_SERVICE=1] bash install.sh
 
 Install elsewhere with `MONAD_BOT_DIR=/path`. The generated service reads its config and stores state and the validator cache there. Set the same variable when starting the bot manually.
 
+The bot reads active stake from native BFT metrics on `:9143` and identifies the validator
+by comparing the public key in `NODE_PUBKEY_FILE` with the staking registry. Point this
+setting to a readable public identity file containing one `Secp public key:` entry. The
+standalone role helper accepts `ROLE_PUBKEY_FILE` or `EXPECTED_SECP` in its configuration.
+Prometheus monitors native BFT and RPC endpoints separately. The bot uses each alert's
+`service` label to distinguish their failures and recoveries.
+
 ## Features
 
 **Push alerts** (sent only on state change, no spam):
