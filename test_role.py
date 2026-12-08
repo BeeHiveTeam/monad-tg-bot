@@ -150,6 +150,17 @@ class Role(unittest.TestCase):
         self.assertEqual(self.ask("--is-validator"), ("unknown", 0))
         self.assertEqual(self.rpc.calls, [])
 
+    def test_role_uses_the_local_public_identity(self):
+        path = Path(self.temp.name) / "public"
+        self.env.pop("EXPECTED_SECP")
+        self.env["ROLE_PUBKEY_FILE"] = str(path)
+        self.rpc.records = {1: record()}
+        self.assertEqual(self.ask(), ("unknown", 0))
+        path.write_text(f"public:Secp public key: {WANTED}\n")
+        self.assertEqual(self.ask(), ("validator-prospective", 0))
+        path.write_text(path.read_text() * 2)
+        self.assertEqual(self.ask(), ("unknown", 0))
+
     def test_active_and_bad_pubkey(self):
         self.rpc.bps = "4.9e1"
         self.assertEqual(self.ask("--is-active"), ("validator-active", 0))

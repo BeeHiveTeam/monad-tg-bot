@@ -21,6 +21,72 @@ with patch.dict(os.environ, {"MONAD_TG_BOT_CONFIG": "/dev/null", "PREFER_IPV4": 
 
 
 class Monitoring(unittest.TestCase):
+    def test_local_public_identity_is_unambiguous_and_reread(self):
+        key = "02" + "ab" * 32
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "identity"
+            with patch.object(bot, "NODE_PUBKEY_FILE", path), patch.object(bot, "_metrics_text", side_effect=AssertionError):
+                self.assertEqual(bot.node_secp(), (None, "pubfile"))
+                for record in (f"Secp public key: {key}", f"/backup/public:Secp public key: {key.upper()}"):
+                    path.write_text(record + "\nBLS public key: 1234\n")
+                    self.assertEqual(bot.node_secp(), (key, None))
+                path.write_text(f"Secp public key: {key}\n" * 2)
+                self.assertEqual(bot.node_secp(), (None, "many"))
+                path.write_text("Secp public key: " + "04" + key[2:])
+                self.assertEqual(bot.node_secp(), (None, "nolabel"))
+
+    def test_native_alerts_distinguish_bft_and_rpc(self):
+        def alert(service, state="firing"):
+            return {"state": state, "labels": {"alertname": "MonadNativeMetricsDown", "service": service,
+                                               "severity": "critical"}, "annotations": {"summary": service}}
+        for alerts, expected in (([alert("monad-bft"), alert("monad-rpc")], ["monad-bft", "monad-rpc"]),
+                                 ([alert("monad-bft", "pending"), alert("monad-rpc")], ["monad-rpc"]),
+                                 ([], [])):
+            response = io.BytesIO(json.dumps({"status": "success", "data": {"alerts": alerts}}).encode())
+            with patch.object(bot.urllib.request, "urlopen", return_value=response):
+                self.assertEqual(bot.prometheus_alerts(),
+                                 [("MonadNativeMetricsDown:" + service, "critical", service) for service in expected])
+
+    def test_prometheus_failure_and_independent_endpoint_recovery(self):
+        bft = ("MonadNativeMetricsDown:monad-bft", "critical", "BFT metrics unavailable")
+        rpc = ("MonadNativeMetricsDown:monad-rpc", "critical", "RPC metrics unavailable")
+        state = {}
+        with ExitStack() as stack:
+            def stub(name, value):
+                return stack.enter_context(patch.object(bot, name, return_value=value))
+            stack.enter_context(patch.object(bot, "SERVICES", []))
+            stack.enter_context(patch.object(bot, "_lang", "en"))
+            stack.enter_context(patch.object(bot.validator_feed, "poll", return_value=[]))
+            stub("validator_lookup", ("unknown", {}))
+            stub("get_sync", {"height": 100, "lag": 0})
+            stub("waltrace_count", 0)
+            stub("get_disk", {"pct": None})
+            stub("watchdog_restart_count", None)
+            stub("watchdog_alive", (None, None))
+            stub("retry_pending", None)
+            stub("save_state", None)
+            bridge = stub("prometheus_alerts", [])
+            sent = stub("broadcast", None)
+            for snapshot, active in (([bft, rpc], [bft[0], rpc[0]]), (None, [bft[0], rpc[0]]),
+                                     ([rpc], [rpc[0]]), ([], [])):
+                bridge.return_value = snapshot
+                sent.reset_mock()
+                state.pop("last_height", None)
+                bot.monitor(state)
+                self.assertEqual(state["prom_alerts"], active)
+                text = sent.call_args.args[0]
+                if snapshot is None:
+                    self.assertTrue(state["prom_down"])
+                    self.assertNotIn(bft[0], text)
+                elif snapshot == [rpc]:
+                    self.assertIn(bft[0], text)
+                    self.assertNotIn(rpc[0], text)
+                elif not snapshot:
+                    self.assertIn(rpc[0], text)
+                else:
+                    self.assertIn(bft[0], text)
+                    self.assertIn(rpc[0], text)
+
     def test_private_atomic_state_for_bot_and_announcement_queue(self):
         from test_mf_announce_watch import maw
         for module, setting in ((bot, "STATE_PATH"), (maw, "STATE")):

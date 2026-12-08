@@ -21,7 +21,7 @@ set -uo pipefail
 CONF="${ROLE_CONF:-/etc/monad-node-role.conf}"
 [ -r "$CONF" ] && . "$CONF"
 NODE_METRICS="${NODE_METRICS:-http://127.0.0.1:9143/metrics}"
-OTEL_METRICS="${OTEL_METRICS:-http://127.0.0.1:8889/metrics}"
+ROLE_PUBKEY_FILE="${ROLE_PUBKEY_FILE:-/home/monad/pubkey-secp-bls}"
 RPC="${RPC:-http://127.0.0.1:8080}"
 EXPECTED_SECP="${EXPECTED_SECP:-}"
 PRECOMPILE="0x0000000000000000000000000000000000001000"
@@ -69,10 +69,7 @@ else
 fi
 
 # ---------- 1. self_stake_bps: >0 = в активном сете. SECP для этого НЕ нужен ----------
-# Формат Prometheus: `имя{метки} значение [timestamp_ms]`. Третье поле необязательно: у ноды
-# на 9143 его нет, у OTEL-коллектора на 8889 — есть. Брать $NF значит на втором эндпоинте
-# прочитать timestamp (~1.8e12) вместо значения и объявить активный сет при нулевом стейке.
-# Поэтому: срезаем блок меток и берём ВТОРОЕ поле — оно и есть значение в обоих случаях.
+# After removing labels, the second field is the value; an optional third field is the timestamp.
 metrics=$(curl "${CURLOPT[@]}" "$NODE_METRICS" 2>/dev/null) || finish unknown
 BPS_RAW=$(printf '%s\n' "$metrics" | grep -E '^monad_state_node_state_self_stake_bps([{ ]|$)' | tr -d '\r' \
   | sed 's/{[^}]*}//' | awk '{print $2}')
@@ -90,14 +87,10 @@ if [ "$BPS" -gt 0 ] 2>/dev/null; then vsay "bps>0 -> активный сет"; f
 SECP="$EXPECTED_SECP"
 if [ -n "$SECP" ]; then vsay "secp из конфига"
 else
-  MAPFILE=$(curl "${CURLOPT[@]}" "$OTEL_METRICS" 2>/dev/null | grep -oE 'secp_key="[0-9a-fA-F]{66}"' | grep -oE '[0-9a-fA-F]{66}' | tr 'A-F' 'a-f' | sort -u)
-  N=$(printf '%s' "$MAPFILE" | grep -c . || true)
-  if [ "$N" -eq 1 ]; then SECP="$MAPFILE"; vsay "secp из метрик otelcol"
-  elif [ "$N" -gt 1 ]; then vsay "в метриках $N разных secp_key — какой наш, неизвестно -> unknown"; finish unknown
-  elif [ -r /home/monad/pubkey-secp-bls ]; then
-    SECP=$(grep -oE 'Secp public key: [0-9a-f]{66}' /home/monad/pubkey-secp-bls 2>/dev/null | grep -oE '[0-9a-f]{66}')
-    [ -n "$SECP" ] && vsay "secp из pubkey-secp-bls"
-  fi
+  [ -r "$ROLE_PUBKEY_FILE" ] || finish unknown
+  SECP=$(awk '/Secp public key:/ { n++; sub(/^.*Secp public key:[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); key=$0 }
+              END { if (n == 1) print key }' "$ROLE_PUBKEY_FILE") || finish unknown
+  [ -n "$SECP" ] && vsay "secp из публичного файла ноды"
 fi
 SECP="${SECP,,}"
 [[ "$SECP" =~ ^0[23][0-9a-f]{64}$ ]] || { vsay "ключ secp не распознан -> unknown"; finish unknown; }

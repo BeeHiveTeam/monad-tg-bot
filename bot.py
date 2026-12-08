@@ -180,9 +180,9 @@ T = {
   "vl_set_unknown": {"en": "Active set: ❔ could not read self_stake_bps", "ru": "Активный сет: ❔ не смог прочитать self_stake_bps", "de": "Aktives Set: ❔ self_stake_bps nicht lesbar"},
   "vl_none":   {"en": "🏛 Not a validator — this node's key is in none of the %s registry entries (full node).", "ru": "🏛 Не валидатор — ключа этой ноды нет ни в одной из %s записей реестра (фулл-нода).", "de": "🏛 Kein Validator — der Schlüssel dieser Node fehlt in allen %s Registry-Einträgen (Full Node)."},
   "vl_unknown":{"en": "🏛 Validator status unknown — %s. This is not the same as \"not a validator\".", "ru": "🏛 Статус валидатора неизвестен — %s. Это НЕ то же, что «не валидатор».", "de": "🏛 Validator-Status unbekannt — %s. Das heißt nicht \"kein Validator\"."},
-  "vl_why_otel":  {"en": "the metrics collector did not answer", "ru": "коллектор метрик не ответил", "de": "der Metrik-Collector antwortete nicht"},
-  "vl_why_nolabel": {"en": "the collector publishes no secp_key label", "ru": "коллектор не публикует метку secp_key", "de": "der Collector veröffentlicht kein secp_key-Label"},
-  "vl_why_many":  {"en": "the collector reports more than one secp_key", "ru": "коллектор отдаёт больше одного secp_key", "de": "der Collector meldet mehr als einen secp_key"},
+  "vl_why_pubfile": {"en": "the node public key file could not be read", "ru": "файл публичного ключа ноды недоступен", "de": "die öffentliche Schlüsseldatei des Knotens ist nicht lesbar"},
+  "vl_why_nolabel": {"en": "the public key file contains no valid secp key", "ru": "в файле нет корректного публичного ключа secp", "de": "die Datei enthält keinen gültigen öffentlichen secp-Schlüssel"},
+  "vl_why_many": {"en": "the public key file contains multiple secp entries", "ru": "в файле несколько записей публичного ключа secp", "de": "die Datei enthält mehrere secp-Schlüssel"},
   "vl_why_rpc":   {"en": "the staking precompile did not answer", "ru": "прекомпайл стейкинга не ответил", "de": "das Staking-Precompile antwortete nicht"},
   "vl_why_budget":{"en": "the registry scan hit its call budget", "ru": "обход реестра упёрся в бюджет вызовов", "de": "der Registry-Scan erreichte sein Aufrufbudget"},
 
@@ -691,9 +691,8 @@ def node_version():
 # стейк» — это выдуманный ответ.
 STAKING_PRECOMPILE = "0x0000000000000000000000000000000000001000"
 GET_VALIDATOR_SEL = "0x2b6d639a"
-# Метка secp_key есть только у коллектора; сама нода на :9143 её не публикует. Зато self_stake_bps
-# есть у ноды. Поэтому два разных источника, а не один.
-OTEL_METRICS = CFG.get("OTEL_METRICS", os.environ.get("OTEL_METRICS", "http://127.0.0.1:8889/metrics"))
+# MF-18: native BFT metrics report stake; the node's public key file identifies the validator.
+NODE_PUBKEY_FILE = CFG.get("NODE_PUBKEY_FILE", os.environ.get("NODE_PUBKEY_FILE", "/home/monad/pubkey-secp-bls"))
 NODE_METRICS = CFG.get("NODE_METRICS", os.environ.get("NODE_METRICS", "http://127.0.0.1:9143/metrics"))
 VAL_CACHE = CFG.get("VAL_CACHE", os.environ.get("VAL_CACHE", os.path.join(BOT_DIR, "validator.json")))
 VAL_SCAN_BUDGET = int(CFG.get("VAL_SCAN_BUDGET", "400"))
@@ -708,21 +707,18 @@ def _metrics_text(url, timeout=5):
 
 
 def node_secp():
-    """(ключ, причина_отказа). Ровно один из двух не None.
-
-    Причины разделены намеренно: «коллектор не отвечает», «метки нет вовсе» и «ключей несколько»
-    чинятся по-разному, и слить их в одно «не смог» значит отправить оператора искать вслепую.
-    Несколько ключей — это тоже отказ: какой из них наш, неизвестно, а угадывать нельзя.
-    """
-    txt = _metrics_text(OTEL_METRICS)
-    if txt is None:
-        return None, "otel"
-    keys = {k.lower() for k in re.findall(r'secp_key="([0-9a-fA-F]{66})"', txt)}
-    if not keys:
-        return None, "nolabel"
+    """Read the local public identity; validator_lookup verifies it against the staking registry."""
+    try:
+        with open(NODE_PUBKEY_FILE, encoding="utf-8") as source:
+            keys = [line.rsplit("Secp public key:", 1)[1].strip().lower() for line in source
+                    if "Secp public key:" in line]
+    except (OSError, UnicodeError):
+        return None, "pubfile"
     if len(keys) > 1:
         return None, "many"
-    return keys.pop(), None
+    if not keys or not re.fullmatch(r"0[23][0-9a-f]{64}", keys[0]):
+        return None, "nolabel"
+    return keys[0], None
 
 
 def self_stake_bps():
