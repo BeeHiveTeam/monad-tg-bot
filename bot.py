@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-monad-tg-bot — Telegram monitoring/ops bot for the Monad node on ovh-117-52.
+monad-tg-bot — Telegram monitoring bot for a Monad node.
 
 Pure stdlib (urllib, json, subprocess). Single-threaded loop:
   - long-polls Telegram getUpdates for commands (/status, /sync, /disk, /waltrace, /node, /help)
@@ -1400,7 +1400,7 @@ def main():
         else:
             # upd is None — не-HTTP сбой: DNS, обрыв, таймаут чтения. Паузы тут не было вовсе,
             # и при быстром отказе (сеть легла) цикл крутился бы вплотную, забивая journald
-            # рядом с боевой нодой. Нарастающая пауза, как в provenance-tg-bot.
+            # рядом с боевой нодой. Увеличиваем паузу между попытками.
             net_fail += 1
             time.sleep(min(2 * (2 ** min(net_fail - 1, 4)), 60))  # 2,4,8,16, далее 32 с
         if time.time() - last_check >= CHECK_INTERVAL:

@@ -81,6 +81,8 @@ from the bot's directory, which belongs to the bot's user.
 The stall watchdog requires a current, registry-aware `/usr/local/bin/monad-node-role` to confirm
 `full-node` when the rounded stake metric is zero. The helper compares the local metrics network with the RPC chain ID before reading the registry. If the metrics omit the network label, set `EXPECTED_CHAIN_ID=143` (mainnet) or `EXPECTED_CHAIN_ID=10143` (testnet) in `/etc/monad-node-role.conf`. Missing role evidence defers the restart to the operator.
 
+For automatic recovery, the local height must stay unchanged while a reference RPC on the same Monad network advances ahead of it. Set `NET_RPC` to override the default reference. The watchdog requires `eth_syncing` to return `false` and checks the role, zero stake, height and service start time again before restart. The old `ALLOW_VALIDATOR_RESTART` override has no effect. Keep only one recovery scheduler enabled per host.
+
 ## Requirements
 
 - Python 3.8+

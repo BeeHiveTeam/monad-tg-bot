@@ -303,7 +303,7 @@ class Monitoring(unittest.TestCase):
 
 class StallWatchdog(unittest.TestCase):
     def check_stall(self, metric, expect_calls, code=0, start="2020-01-01", restart_rc="0", allow="0",
-                    interrupt_rpc=False, role="full-node"):
+                    interrupt_rpc=False, role="full-node", ref="ok", syncing="false"):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             def stub(name, body):
@@ -312,16 +312,31 @@ class StallWatchdog(unittest.TestCase):
                 f.chmod(0o700)
             stub("systemctl", 'case "$1" in is-active) echo active;; show) echo "$START";; '
                  'restart) echo "$2" >> "$CALLS"; exit "$RESTART_RC";; *) exit 99;; esac')
-            stub("monad-node-role", 'echo "$ROLE_RESPONSE"')
-            stub("curl", 'case "$*" in *eth_blockNumber*) [ "$RPC_UP" = 1 ] && echo \'{"result":"0xa"}\';; '
-                 '*) [ -z "$METRIC" ] || echo "monad_state_node_state_self_stake_bps $METRIC";; esac')
+            stub("monad-node-role", 'echo "$ROLE_RESPONSE"; '
+                 'if [ "$REF" = role_error ] && [ -e "$STATE.ref" ]; then exit 1; fi')
+            stub("sleep", "exit 0")
+            stub("curl", """case "$*" in
+              *reference*eth_chainId*) if [ "$REF" = wrong ]; then v=0x8f; else v=0x279f; fi ;;
+              *eth_chainId*) v=0x279f ;;
+              *eth_syncing*) echo '{"jsonrpc":"2.0","id":1,"result":'"$SYNCING"'}'; exit ;;
+              *reference*eth_blockNumber*)
+                if [ -e "$STATE.ref" ] && [ "$REF" != stalled ]; then v=0xd; else v=0xc; fi
+                touch "$STATE.ref" ;;
+              *eth_blockNumber*) [ "$RPC_UP" = 1 ] || exit 1; v=0xa ;;
+              *) [ -z "$METRIC" ] || echo "monad_state_node_state_self_stake_bps $METRIC"
+                 if [ "$REF" = stake_change ] && [ -e "$STATE.ref" ]; then echo "monad_state_node_state_self_stake_bps 1"; fi
+                 if [ "$REF" = partial ]; then exit 18; fi
+                 exit 0 ;;
+            esac
+            echo '{"jsonrpc":"2.0","id":1,"result":"'"$v"'"}'""")
             state = d / "state"
             state.write_text("10 1 0\n")
             calls = d / "calls"
             env = dict(os.environ, PATH=f"{d}:{os.environ['PATH']}", STATE=str(state),
                        VSTATE=str(d / "old-role"), METRIC=metric, START=start, CALLS=str(calls),
                        RESTART_RC=restart_rc, ALLOW_VALIDATOR_RESTART=allow, RPC_UP="1",
-                       ROLE_CHECK=str(d / "monad-node-role"), ROLE_RESPONSE=role)
+                       ROLE_CHECK=str(d / "monad-node-role"), ROLE_RESPONSE=role, REF=ref,
+                       SYNCING=syncing, NET_RPC="http://reference")
             if interrupt_rpc:
                 subprocess.run(["bash", str(ROOT / "monad-stall-watchdog")], env={**env, "RPC_UP": "0"},
                                capture_output=True, text=True, timeout=3, check=True)
@@ -341,7 +356,16 @@ class StallWatchdog(unittest.TestCase):
         self.check_stall("0", ["monad-bft"])
         self.check_stall("0", [], role="unknown")
         self.check_stall("0", [], role="validator-prospective")
-        self.check_stall("", ["monad-bft"], allow="1")
+        self.check_stall("", [], allow="1")
+        self.check_stall("1", [], allow="1")
+        self.check_stall("0", [], ref="wrong")
+        self.check_stall("0", [], ref="stalled")
+        self.check_stall("0", [], syncing="true")
+
+    def test_incomplete_metrics_and_last_minute_role_changes(self):
+        for case in ("partial", "role_error", "stake_change"):
+            with self.subTest(case=case):
+                self.check_stall("0", [], ref=case)
 
     def test_unknown_start_time(self):
         self.check_stall("0", [], start="")

@@ -1,17 +1,11 @@
 #!/usr/bin/env bash
 # monad-stall-watchdog — авто-рестарт monad-bft при зависании консенсуса.
-# Урок инцидента 2026-07-19: после транзиентной сетевой деградации нода
-# зависла в local-timeout на 5 часов и не восстановилась сама; ручной
-# systemctl restart monad-bft вернул её к жизни. Этот watchdog делает то же
-# автоматически.
-#
-# Логика: eth_blockNumber не меняется >= STALL_MIN минут при активном
-# monad-bft -> restart. Грейсы: сервис моложе GRACE_MIN мин (statesync после
-# старта) не трогаем; между рестартами COOLDOWN_MIN мин; пустой ответ RPC
-# stall'ом НЕ считается (во время statesync RPC легально молчит).
+# Только для подтверждённой full-node с остановившейся высотой.
+# Проверяем повторно роль и состояние перед перезапуском. При неполных
+# данных оставляем управление оператору.
 # Cron: */5 * * * * /usr/local/bin/monad-stall-watchdog >> /var/log/monad-stall-watchdog.log 2>&1
 
-set -u
+set -uo pipefail
 # Переопределяемы, как и пороги ниже: иначе скрипт нельзя прогнать на подставном RPC, и любая
 # проверка веток бьёт по боевой ноде.
 RPC=${RPC:-http://localhost:8080}
@@ -55,16 +49,28 @@ if [ $((NOW - START_EPOCH)) -lt $((GRACE_MIN * 60)) ]; then
   echo "$(TS) SKIP — сервис моложе ${GRACE_MIN} мин (statesync-грейс)"; exit 0
 fi
 
-# Пробелы вокруг двоеточия допустимы в JSON: шаблон без них молча превращал любой ответ
-# форматирующего сервера в «RPC пуст» и отключал сторож насовсем.
-HEX=$(curl -s --max-time 8 -X POST "$RPC" -H 'Content-Type: application/json' \
-  --data '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' 2>/dev/null \
-  | grep -oE '"result"[[:space:]]*:[[:space:]]*"0x[0-9a-f]+"' | grep -oE '0x[0-9a-f]+')
-if [ -z "$HEX" ]; then
+rpc_value() {
+  local url=$1 method=$2
+  curl -fsS --max-time 6 -X POST "$url" -H 'Content-Type: application/json' \
+    --data "{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":[],\"id\":1}" 2>/dev/null |
+    python3 -I -c '
+import json,re,sys
+try:
+    data=json.load(sys.stdin)
+    value=data["result"]
+    if data.get("jsonrpc")!="2.0" or type(data.get("id")) is not int or data["id"]!=1 or "error" in data: sys.exit(1)
+    if sys.argv[1]=="eth_syncing":
+        sys.exit(0 if value is False else 1)
+    if not isinstance(value,str) or not re.fullmatch("0x[0-9a-fA-F]{1,15}",value): sys.exit(1)
+    print(int(value,16))
+except (KeyError, TypeError, ValueError):
+    sys.exit(1)
+' "$method"
+}
+if ! H=$(rpc_value "$RPC" eth_blockNumber); then
   save_state unknown "$NOW" "$LAST_RESTART" || exit 1
-  echo "$(TS) NO-DATA — RPC пуст (statesync?), stall не считаем"; exit 0
+  echo "$(TS) NO-DATA — RPC не ответил"; exit 0
 fi
-H=$((HEX))
 
 if [ "$PREV_H" = unknown ] || [ "$H" -ne "$PREV_H" ]; then
   save_state "$H" "$NOW" "$LAST_RESTART" || exit 1
@@ -83,47 +89,39 @@ if [ $((NOW - LAST_RESTART)) -lt $((COOLDOWN_MIN * 60)) ]; then
   exit 0
 fi
 
-# ---- гейт валидатора ----------------------------------------------------------
-# На фулл-ноде рестарт безобиден. На валидаторе В АКТИВНОМ СЕТЕ рестарт, попавший в наш слот
-# предложения, стоит пропущенных блоков. Признак берём документированный: метрика
-# monad_state_node_state_self_stake_bps («Self stake in basis points»), >0 = мы в сете.
-# НЕ beneficiary из node.toml: это адрес выплат, он есть и у фулл-ноды, и у валидатора вне сета.
-#
-# Формат Prometheus: `имя{метки} значение [timestamp_ms]`, третье поле необязательно. Берём
-# ВТОРОЕ поле, а не последнее: у коллектора последнее — timestamp (~1.8e12), и нода с нулевым
-# стейком была бы объявлена активным валидатором.
+# Нулевой округлённый вес не исключает зарегистрированного валидатора.
 NODE_METRICS=${NODE_METRICS:-http://127.0.0.1:9143/metrics}
-
-BPS=$(curl -s --max-time 5 "$NODE_METRICS" 2>/dev/null \
-  | grep -E '^monad_state_node_state_self_stake_bps([{ ]|$)' | tr -d '\r' \
-  | sed 's/{[^}]*}//' | awk '{print $2}')
-BPS_LINES=$(printf '%s' "$BPS" | grep -c . || true)
-
-if [ "$BPS_LINES" = "1" ] && awk -v n="$BPS" 'BEGIN {exit !(n ~ /^[0-9]+([.][0-9]+)?$/ && n+0 <= 10000)}'; then
-  if awk -v n="$BPS" 'BEGIN {exit !(n+0 > 0)}'; then
-    if [ "${ALLOW_VALIDATOR_RESTART:-0}" != "1" ]; then
-      echo "$(TS) BLOCKED — self_stake_bps=$BPS: нода В АКТИВНОМ СЕТЕ, рестарт может стоить блоков."
-      echo "$(TS)   stall $((STUCK_SEC / 60)) мин. НУЖНО ВМЕШАТЕЛЬСТВО ВРУЧНУЮ (или ALLOW_VALIDATOR_RESTART=1)."
-      exit 0
-    fi
-    echo "$(TS) WARN — активный валидатор, но ALLOW_VALIDATOR_RESTART=1: перезапускаю намеренно."
-  elif [ "${ALLOW_VALIDATOR_RESTART:-0}" != "1" ]; then
-    # Нулевой округлённый вес сам по себе не устанавливает роль.
-    role_check=${ROLE_CHECK:-/usr/local/bin/monad-node-role}
-    if ! role=$("$role_check" 2>/dev/null) || [ "$role" != "full-node" ]; then
-      echo "$(TS) BLOCKED — при нулевом весе роль full-node не подтверждена."; exit 0
-    fi
-  fi
-else
-  # Роль может измениться на границе эпохи, пока метрики недоступны.
-  if [ "${ALLOW_VALIDATOR_RESTART:-0}" != "1" ]; then
-    echo "$(TS) BLOCKED — текущую роль по self_stake_bps подтвердить не удалось."
-    echo "$(TS)   stall $((STUCK_SEC / 60)) мин. НУЖНО ВМЕШАТЕЛЬСТВО ВРУЧНУЮ (или ALLOW_VALIDATOR_RESTART=1)."
-    exit 0
-  fi
-  echo "$(TS) WARN — роль неизвестна, оператор явно разрешил перезапуск."
-fi
-
+role_check=${ROLE_CHECK:-/usr/local/bin/monad-node-role}
+blocked() { echo "$(TS) BLOCKED — $*"; exit 0; }
+confirm_full_node() {
+  local bps role
+  bps=$(curl -fsS --max-time 5 "$NODE_METRICS" 2>/dev/null |
+    awk '/^monad_state_node_state_self_stake_bps([{[:space:]]|$)/ {
+      sub(/\r$/, ""); sub(/{[^}]*}/, ""); count++; print $2
+    } END { if (count != 1) exit 1 }') || return 1
+  [[ $bps =~ ^0([.]0+)?$ ]] || return 1
+  role=$("$role_check" 2>/dev/null) && [[ $role == full-node ]]
+}
+confirm_full_node || blocked "нет подтверждения роли full-node с нулевым весом"
+chain=$(rpc_value "$RPC" eth_chainId) || blocked "неизвестна локальная сеть"
+case "$chain" in
+  10143) ref=${NET_RPC:-https://testnet-rpc.monad.xyz} ;;
+  143) ref=${NET_RPC:-https://rpc.monad.xyz} ;;
+  *) blocked "неизвестная сеть" ;;
+esac
+ref_chain=$(rpc_value "$ref" eth_chainId) && [[ $ref_chain == "$chain" ]] || blocked "сети RPC не совпадают"
+first=$(rpc_value "$ref" eth_blockNumber) || blocked "нет высоты сети"
+sleep 2
+second=$(rpc_value "$ref" eth_blockNumber) || blocked "нет второй высоты сети"
+(( second > first && first > H )) || blocked "отставание не подтверждено"
+latest=$(rpc_value "$RPC" eth_blockNumber) && [[ $latest == "$H" ]] || blocked "состояние ноды изменилось"
+rpc_value "$RPC" eth_syncing || blocked "статус синхронизации не подтверждён"
+local_chain=$(rpc_value "$RPC" eth_chainId) && ref_chain=$(rpc_value "$ref" eth_chainId) &&
+  [[ $local_chain == "$chain" && $ref_chain == "$chain" ]] || blocked "сеть изменилась"
+confirm_full_node || blocked "роль изменилась или не подтверждена"
+latest=$(rpc_value "$RPC" eth_blockNumber) && [[ $latest == "$H" ]] || blocked "высота изменилась"
+current_start=$(systemctl show monad-bft -p ExecMainStartTimestamp --value 2>/dev/null) &&
+  [[ $current_start == "$START" ]] && systemctl is-active --quiet monad-bft || blocked "сервис изменился"
 echo "$(TS) ACTION — блок $H не растёт $((STUCK_SEC / 60)) мин: restarting monad-bft"
 save_state "$H" "$PREV_T" "$NOW" || exit 1
 if ! systemctl restart monad-bft; then
