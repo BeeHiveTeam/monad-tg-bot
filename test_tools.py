@@ -32,10 +32,48 @@ class Tools(unittest.TestCase):
                 self.assertEqual(bot.tools_check()["integrity"], "unknown")
                 run.assert_not_called()
 
-    def test_no_checkout(self):
+    def test_install_offer_once_until_installed(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(bot, "TOOLS_PATH", Path(d)/"tools"), \
+                patch.object(bot.tools_feed, "report") as check:
+            st = {}
+            notice, = bot.tools_alerts(st, 0)
+            self.assertIn(bot.TOOLS_GUIDE, notice)
+            self.assertIn("MONAD_TOOLS_DIR", notice)
+            bot.TOOLS_PATH.mkdir()
+            st = json.loads(json.dumps(st))
+            self.assertEqual(bot.tools_alerts(st, 86400), [])
+            check.assert_not_called()
+            (bot.TOOLS_PATH/"VERSION").write_text("1.0.0")
+            check.return_value = sample(status="current", latest="1.0.0")
+            self.assertFalse(bot.tools_alerts(st, 90000))
+            self.assertNotIn("tools_alert", st)
+            check.return_value = sample(status="critical")
+            self.assertIn("releases/tag/", bot.tools_alerts(st, 93600)[0])
+
+    def test_install_offer_localized_and_manual(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(bot, "TOOLS_PATH", Path(d)), \
+                patch.object(bot, "ALLOWED", {"42"}), patch.object(bot, "send") as send, \
+                patch.object(bot.tools_feed, "download") as download, patch("subprocess.run") as run:
+            for lang, verb in (("en","Install"), ("ru","Установите"), ("de","Installieren")):
+                with patch.object(bot, "_lang", lang):
+                    bot.handle({"chat":{"id":42}, "text":"/tools"})
+                    text = send.call_args.args[1]
+                    self.assertIn(verb, text)
+                    self.assertIn("https://github.com/BeeHiveTeam/monad-tools#quick-start", text)
+                    self.assertNotIn(d, text)
+            run.assert_not_called()
+            download.assert_not_called()
+
+    def test_damaged_or_invalid_path_is_not_missing(self):
         with tempfile.TemporaryDirectory() as d, patch.object(bot, "TOOLS_PATH", Path(d)):
-            self.assertFalse(bot.tools_alerts({}, 10))
-            self.assertIn("MONAD_TOOLS_DIR", bot.tools_status(bot.tools_check()))
+            (Path(d)/"VERSION").write_text("1.0.0")
+            alert, = bot.tools_alerts({}, 0)
+            self.assertNotIn(bot.TOOLS_GUIDE, alert)
+            self.assertEqual(bot.tools_check()["integrity"], "unknown")
+            with patch.object(Path, "lstat", side_effect=PermissionError):
+                self.assertNotIn(bot.TOOLS_GUIDE, bot.tools_status(bot.tools_check()))
+            with patch.object(bot, "TOOLS_PATH", Path("relative")):
+                self.assertNotIn(bot.TOOLS_GUIDE, bot.tools_status(bot.tools_check()))
 
     def test_only_authorized_button_or_command(self):
         with patch.object(bot, "ALLOWED", {"42"}), patch.object(bot, "tools_check", return_value=sample()) as call, \

@@ -17,12 +17,7 @@ from collections import deque
 import calendar, json, math, os, re, signal, ssl, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 
 # --- IPv4 вперёд ---------------------------------------------------------------
-# api.telegram.org отдаёт и A, и AAAA. На хосте с глобальным IPv6, у которого маршрут до
-# Telegram не работает (наш случай на OVH), getaddrinfo ставит IPv6 первым, а urllib, в отличие
-# от curl, не умеет Happy Eyeballs: он перебирает адреса по порядку и на каждом ждёт ПОЛНЫЙ
-# таймаут. Замер: 2 запроса из 20 висли 5.7 и 24.7 с, при принудительном IPv4 — 0 из 20.
-# Наружу это выглядело как «кнопка не отвечает»: висел sendMessage, а не обработчик.
-# Не фильтруем, а переупорядочиваем — на хосте только с IPv6 список останется прежним.
+# Prefer IPv4 when IPv6 routing to Telegram is unreliable. Keep IPv6 as fallback.
 if os.environ.get("PREFER_IPV4", "1") != "0":
     import socket as _socket
     _orig_getaddrinfo = _socket.getaddrinfo
@@ -33,20 +28,11 @@ if os.environ.get("PREFER_IPV4", "1") != "0":
 
     _socket.getaddrinfo = _ipv4_first
 
-# Пути переопределяемы окружением: иначе бота нельзя ни прогнать на тестовой конфигурации,
-# ни поставить в раскладку, отличную от нашей. Умолчания прежние.
+# Allow separate paths for configuration, state and tests.
 BOT_DIR = os.environ.get("MONAD_BOT_DIR", "/opt/monad-tg-bot")
 CFG_PATH = os.environ.get("MONAD_TG_BOT_CONFIG", os.path.join(BOT_DIR, "config.env"))
 STATE_PATH = os.environ.get("MONAD_TG_BOT_STATE", os.path.join(BOT_DIR, "state.json"))
-# Логи watchdog-ов. Исторически бот знал только про waltrace-watchdog, но баг waltrace
-# починен апстримом в monad 0.15.2, и этот watchdog снят с cron — его лог заморожен навсегда.
-# Живой сейчас monad-stall-watchdog (зависание консенсуса, урок инцидента 2026-07-19), и его
-# бот не видел вовсе. Смотрим оба: waltrace оставлен на случай возврата, ведущий — stall.
-# Известные пути — как запасной вариант. Реальный список берём из cron: в природе встречаются
-# как минимум три watchdog-а (monad-stall-watchdog, monad-waltrace-watchdog и monad-watchdog из
-# репозитория monad-tools), и на второй нашей ноде работает именно третий, чей лог
-# /var/log/monad-watchdog.log в захардкоженном списке отсутствовал — мониторинг watchdog там был
-# мёртв целиком, при этом бот бодро рапортовал бы «watchdog молчит».
+# Fallback paths for the supported watchdogs when cron discovery is unavailable.
 WATCHDOG_LOGS_DEFAULT = [
     "/var/log/monad-stall-watchdog.log",
     "/var/log/monad-waltrace-watchdog.log",
@@ -81,7 +67,7 @@ RPC = "http://localhost:8080"
 SERVICES = ["monad-bft", "monad-execution", "monad-rpc"]
 # Сколько рестартов за один цикл мониторинга считать crash-loop'ом, а не единичным рестартом.
 CRASHLOOP_RESTARTS = int(os.environ.get("CRASHLOOP_RESTARTS", "2"))
-# Порог флуда waltrace за 5 мин. Штатно 0; на регрессии 2026-07-31 было ~67 000.
+# Порог флуда waltrace за 5 мин. Штатно 0.
 WALTRACE_FLOOD_5MIN = int(os.environ.get("WALTRACE_FLOOD_5MIN", "100"))
 HOST = os.uname().nodename
 
@@ -298,6 +284,14 @@ TOOLS_LABELS = {
 }
 
 
+TOOLS_GUIDE = "https://github.com/BeeHiveTeam/monad-tools#quick-start"
+TOOLS_SETUP = {
+    "en": "Monad Tools not found in the configured directory. Install Monad Tools to get update alerts.",
+    "ru": "Monad Tools не найдены в указанной папке. Установите утилиты, чтобы получать уведомления об обновлениях.",
+    "de": "Monad Tools wurden im konfigurierten Verzeichnis nicht gefunden. Installieren Sie Monad Tools für Update-Hinweise.",
+}
+
+
 def tools_button():
     return {"text": "🧰 " + TOOLS_LABELS.get(_lang, TOOLS_LABELS["en"])[0], "callback_data": "tools"}
 
@@ -306,6 +300,8 @@ def tools_status(report):
     labels = TOOLS_LABELS.get(_lang, TOOLS_LABELS["en"])
     if not report:
         return "Monad Tools\n" + labels[8]
+    if report["status"] == "missing":
+        return "\n".join((TOOLS_SETUP.get(_lang, TOOLS_SETUP["en"]), TOOLS_GUIDE, labels[8]))
     level = report["status"]
     index = {"current": 1, "available": 2, "recommended": 3, "critical": 4}.get(level, 5)
     lines = ["Monad Tools · " + labels[index],
@@ -321,7 +317,19 @@ def tools_status(report):
 
 def tools_check():
     # Never execute scripts from the configured directory. Only read signed metadata and hash files.
-    if not TOOLS_PATH.is_absolute() or not (TOOLS_PATH / tools_feed.MANIFEST).is_file():
+    if not TOOLS_PATH.is_absolute():
+        return None
+    # Do not present an unreadable or damaged installation as a fresh install.
+    try:
+        TOOLS_PATH.lstat()
+    except FileNotFoundError:
+        return {"status": "missing"}
+    except OSError:
+        return None
+    try:
+        if not TOOLS_PATH.is_symlink() and next(TOOLS_PATH.iterdir(), None) is None:
+            return {"status": "missing"}
+    except OSError:
         return None
     return tools_feed.report(TOOLS_PATH, disabled=TOOLS_OFFLINE)
 
@@ -333,6 +341,13 @@ def tools_alerts(st, now):
     report = tools_check()
     if not report:
         return []
+    if report["status"] == "missing":
+        if st.get("tools_alert") == ["missing"]:
+            return []
+        st["tools_alert"] = ["missing"]
+        return [tools_status(report)]
+    if st.get("tools_alert") == ["missing"]:
+        st.pop("tools_alert")
     problem = (report["integrity"] != "verified" or
                report["watchdog"] in ("different", "unknown"))
     if not problem and report["status"] in ("current", "unknown"):
@@ -666,11 +681,7 @@ def watchdog_needs_attention():
     return ""
 
 def watchdog_configured():
-    """Установлен ли вообще какой-нибудь watchdog на этом хосте.
-
-    Хост без watchdog — законная конфигурация (проверено: на второй нашей ноде нет ни одного
-    из логов). Без этой проверки бот вечно слал бы «watchdog молчит» там, где молчать нечему.
-    """
+    """Avoid stale-log alarms when no watchdog is installed."""
     for p in WATCHDOG_LOGS:
         if sh("test -f %s && echo yes" % p) == "yes":
             return True
@@ -726,8 +737,7 @@ def watchdog_restart_count():
         # Считаем СОБЫТИЯ, а не строки. Два независимых искажения жили в одной команде:
         #
         # 1. Двойной счёт. Один рестарт пишет обе строки — "restarting monad-bft to clear ..."
-        #    и следом "restarted monad-bft — flood was ...". На нашем логе это ровно 33 и 33,
-        #    то есть счётчик показывал 66 при 33 реальных рестартах.
+        #    и следом "restarted monad-bft". Учитываем только подтверждённый рестарт.
         # 2. Инверсия. monad-watchdog логирует отказы от рестарта теми же словами:
         #    "Will NOT auto-restart", "NOT auto-restarting (would miss slots)",
         #    "Not auto-restarting on a blind 0", "NOT restarting". Каждый такой отказ —
@@ -1030,9 +1040,7 @@ def fmt_status():
         L.append(tr("st_ok"))
     s = get_sync()
     if s["height"] is not None:
-        # Значок ставится по lag, а НЕ по eth_syncing. eth_syncing=false означает лишь
-        # «процесс синхронизации не идёт», и это же значение отдаёт намертво вставшая нода:
-        # 2026-08-07 нода стояла на одном блоке и отставала на тысячи, а /status рисовал ✅.
+        # A stalled node can also return eth_syncing=false. Check lag instead.
         # lag=None — это «не смог измерить», отдельное третье состояние, не «здоров».
         sync_txt = sync_symbol(s)
         lag = "?" if s["lag"] is None else "%ds" % s["lag"]
@@ -1224,7 +1232,7 @@ def monitor(st):
         elif not behind and st.get("behind"):
             alerts.append(tr("a_lag_ok") % s["lag"])
         st["behind"] = behind
-    # БЛОК НЕ РАСТЁТ (урок инцидента 2026-07-19: 5ч фриза с одним тихим алертом)
+    # Alert on sustained stalls and repeat until the height advances.
     h = s["height"]
     if h is not None:
         if st.get("last_height") == h:
@@ -1254,10 +1262,7 @@ def monitor(st):
             st["last_realert"] = now
     else:
         st["last_realert"] = 0
-    # Флуд waltrace. Проверка существовала только в /status — то есть срабатывала, лишь если
-    # человек сам спросит. 2026-07-31 регрессия на 0.15.2 (сообщение «waltrace thread stopped»,
-    # ~220 строк/с) шла 4.5 часа, и ни один канал о ней не сообщил: правила в Prometheus нет,
-    # метрики нет, в monitor() счётчик не заглядывал. Пассивный индикатор — не мониторинг.
+    # Check waltrace even when nobody requests /status.
     _n = waltrace_count()
     if _n is not None:
         flooding = _n >= WALTRACE_FLOOD_5MIN
@@ -1378,7 +1383,7 @@ def dispatch(cid, cmd):
                 state = {"network": FEED_NETWORK}
             message += "\n\n" + validator_feed.describe(state, _lang, time.time())
         send(cid, message, kb=True)
-    elif cmd == "help":   send(cid, tr("help") % HOST, kb=True)
+    elif cmd == "help":   send(cid, tr("help") % HOST + "\n/tools · " + tools_button()["text"], kb=True)
     elif cmd == "lang":
         # Cycle EN -> RU -> DE. Show the full help right away: Telegram does not re-render
         # earlier messages, so a bare confirmation looks like nothing changed.
