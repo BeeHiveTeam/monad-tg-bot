@@ -95,14 +95,14 @@ if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
   if [[ -e "$here/.git" && -f "$here/config.env.example" ]]; then checkout=$here; fi
 fi
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
-for f in bot.py validator_feed.py config.env.example monad-tg-bot.service monad-stall-watchdog monad-node-role mf-announce-watch; do
+for f in bot.py tools_feed.py validator_feed.py config.env.example monad-tg-bot.service monad-stall-watchdog monad-node-role mf-announce-watch; do
   if [[ -n "$checkout" ]]; then
     cp -- "$checkout/$f" "$TMP/$f" || die "Missing checkout file: $f"
   else
     curl -fsSL "$REPO_RAW/$f" -o "$TMP/$f" || die "Could not download $f"
   fi
 done
-python3 -m py_compile "$TMP/bot.py" "$TMP/validator_feed.py" || die "Downloaded bot.py does not compile — not installing it."
+python3 -m py_compile "$TMP/bot.py" "$TMP/tools_feed.py" "$TMP/validator_feed.py" || die "Downloaded bot.py does not compile — not installing it."
 python3 -m py_compile "$TMP/mf-announce-watch" || die "Downloaded mf-announce-watch does not compile — not installing it."
 bash -n "$TMP/monad-node-role" && bash -n "$TMP/monad-stall-watchdog" || die "Invalid role or watchdog script"
 ok "Prepared bot and monitoring scripts"
@@ -185,6 +185,7 @@ if len(ids) == 1:
 fi
 
 $SUDO mkdir -p "$DEST"
+$SUDO install -m 644 "$TMP/tools_feed.py" "$DEST/tools_feed.py"
 $SUDO install -m 644 "$TMP/validator_feed.py" "$DEST/validator_feed.py"
 $SUDO install -m 755 "$TMP/bot.py" "$DEST/bot.py"
 $SUDO install -m 644 "$TMP/config.env.example" "$DEST/config.env.example"

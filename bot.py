@@ -10,6 +10,8 @@ Config: /opt/monad-tg-bot/config.env   State: /opt/monad-tg-bot/state.json
 Runs as root (needs systemctl/journalctl/df and the root-owned watchdog log).
 """
 import validator_feed
+import tools_feed
+from pathlib import Path
 from collections import deque
 
 import calendar, json, math, os, re, signal, ssl, subprocess, sys, tempfile, time, urllib.parse, urllib.request
@@ -281,6 +283,69 @@ T = {
 }
 
 
+TOOLS_PATH = Path(CFG.get("MONAD_TOOLS_DIR", "/opt/monad-tools"))
+TOOLS_OFFLINE = CFG.get("MONAD_TOOLS_OFFLINE", "").lower() in ("yes", "true", "1")
+TOOLS_LABELS = {
+    "en": ("Tool updates", "Current", "Available", "Recommended", "Critical",
+           "Unknown", "Local integrity check failed", "Review separate watchdog copy",
+           "Set MONAD_TOOLS_DIR to a signed checkout in config.env."),
+    "ru": ("Обновления инструментов", "Актуально", "Доступно", "Рекомендуется", "Критическое",
+           "Нет данных", "Проверьте целостность", "Проверьте отдельную копию watchdog",
+           "Укажите путь к подписанной версии в MONAD_TOOLS_DIR в config.env."),
+    "de": ("Tool-Updates", "Aktuell", "Verfügbar", "Empfohlen", "Kritisch",
+           "Unbekannt", "Integrität prüfen", "Separate Watchdog-Kopie prüfen",
+           "MONAD_TOOLS_DIR in config.env auf die signierte Installation setzen."),
+}
+
+
+def tools_button():
+    return {"text": "🧰 " + TOOLS_LABELS.get(_lang, TOOLS_LABELS["en"])[0], "callback_data": "tools"}
+
+
+def tools_status(report):
+    labels = TOOLS_LABELS.get(_lang, TOOLS_LABELS["en"])
+    if not report:
+        return "Monad Tools\n" + labels[8]
+    level = report["status"]
+    index = {"current": 1, "available": 2, "recommended": 3, "critical": 4}.get(level, 5)
+    lines = ["Monad Tools · " + labels[index],
+             (report["installed"] or "?") + " → " + (report["latest"] or "?")]
+    if report["integrity"] != "verified":
+        lines.append("⚠ " + labels[6])
+    if report["watchdog"] in ("different", "unknown"):
+        lines.append("⚠ " + labels[7])
+    if index in (2, 3, 4):
+        lines.append("https://github.com/BeeHiveTeam/monad-tools/releases/tag/v" + report["latest"])
+    return "\n".join(lines)
+
+
+def tools_check():
+    # Never execute scripts from the configured directory. Only read signed metadata and hash files.
+    if not TOOLS_PATH.is_absolute() or not (TOOLS_PATH / tools_feed.MANIFEST).is_file():
+        return None
+    return tools_feed.report(TOOLS_PATH, disabled=TOOLS_OFFLINE)
+
+
+def tools_alerts(st, now):
+    if 0 <= now - st.get("tools_attempt", -3600) < 3600:
+        return []
+    st["tools_attempt"] = now
+    report = tools_check()
+    if not report:
+        return []
+    problem = (report["integrity"] != "verified" or
+               report["watchdog"] in ("different", "unknown"))
+    if not problem and report["status"] in ("current", "unknown"):
+        if report["status"] == "current":
+            st.pop("tools_alert", None)
+        return []
+    key = [report[k] for k in ("installed", "latest", "status", "integrity", "watchdog")]
+    if key == st.get("tools_alert"):
+        return []
+    st["tools_alert"] = key
+    return [tools_status(report)]
+
+
 def tr(key):
     return T[key].get(_lang, T[key]["en"])
 
@@ -292,6 +357,7 @@ def keyboard():
         [{"text": tr("b_disk"), "callback_data": "disk"}, {"text": tr("b_wal"), "callback_data": "waltrace"}],
         [{"text": tr("b_node"), "callback_data": "node"}, {"text": tr("b_help"), "callback_data": "help"}],
         [{"text": tr("b_val"), "callback_data": "validator"}],
+        [tools_button()],
         [{"text": tr("b_lang"), "callback_data": "lang"}],
     ]})
 
@@ -1277,6 +1343,10 @@ def monitor(st):
         # An external provider or a configuration error must not suppress local alerts.
         sys.stderr.write("validator feed error: %s\n" % exc)
 
+    try:
+        alerts.extend(tools_alerts(st, int(time.time())))
+    except Exception:
+        sys.stderr.write("Tools update check unavailable\n")
     if alerts:
         broadcast("\n\n".join(alerts), st)
     retry_pending(st)
@@ -1287,6 +1357,13 @@ CB_SEEN = {}  # (cid:data) -> ts последнего исполнения кн�
 
 def dispatch(cid, cmd):
     global _lang
+    if cmd == "tools":
+        try:
+            message = tools_status(tools_check())
+        except Exception:
+            message = "Monad Tools · " + TOOLS_LABELS.get(_lang, TOOLS_LABELS["en"])[5]
+        send(cid, message, kb=True)
+        return
     # общий диспетчер для /команд и нажатий кнопок
     if cmd == "status":   send(cid, fmt_status(), kb=True)
     elif cmd == "sync":   send(cid, fmt_sync(), kb=True)

@@ -53,7 +53,7 @@ class Installer(unittest.TestCase):
         self.stub("curl", 'cp "$CHECKOUT/$(basename "$2")" "$4"')
         result = self.install(piped=True, BOT_TOKEN="replaced")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        for name in ("validator_feed.py", "bot.py", "monad-node-role", "monad-stall-watchdog", "mf-announce-watch"):
+        for name in ("validator_feed.py", "tools_feed.py", "bot.py", "monad-node-role", "monad-stall-watchdog", "mf-announce-watch"):
             self.assertEqual((self.dest / name).read_bytes(), (ROOT / name).read_bytes())
         self.assertEqual(cfg.read_bytes(), original)
         self.assertEqual((self.dest / "state.json").read_text(), '{"offset": 21}')
