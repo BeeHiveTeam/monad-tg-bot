@@ -102,3 +102,83 @@ class Tools(unittest.TestCase):
             self.assertNotIn("tools_alert", st)
             call.return_value = sample(watchdog="different", status="current")
             self.assertTrue(bot.tools_alerts(st, 18000))
+
+    def test_check_now_presentation_and_throttling(self):
+        with patch.object(bot, "ALLOWED", {"42"}), patch.object(bot, "CB_SEEN", {}), \
+                patch.object(bot, "_last_manual_check", None), patch.object(bot, "send") as send, \
+                patch.object(bot, "tg", return_value={"ok": True}), \
+                patch.object(bot, "tools_check", return_value=sample(checked=3600)) as check:
+            cb = {"data": "tools_refresh", "message": {"chat": {"id": 42, "type": "private"}},
+                  "from": {"id": 77}}
+            bot.handle_callback(cb)
+            bot.handle({"chat": {"id": 77}, "text": "/tools_refresh"})
+            check.assert_not_called()
+            cb["from"]["id"] = 42
+            bot.handle_callback(cb)
+            check.assert_called_once_with(refresh=True)
+            self.assertIn("01:00:00 UTC", send.call_args.args[1])
+            bot.handle({"chat": {"id": 42}, "text": "/tools_refresh"})
+            self.assertIn("30", send.call_args.args[1])
+            check.assert_called_once()
+            for lang in ("ru", "en", "de"):
+                with patch.object(bot, "_lang", lang):
+                    rows = json.loads(bot.keyboard())["inline_keyboard"]
+                    self.assertIn([bot.tools_refresh_button()], rows)
+                    text = bot.tools_status(sample(checked=3600, source="stale"))
+                    for label in bot.TOOLS_TIMING[lang][1:3]:
+                        self.assertIn(label, text)
+
+    def test_hourly_feed_and_last_success(self):
+        feed = bot.tools_feed
+        with tempfile.TemporaryDirectory() as d, patch.object(feed, "cache_dir", return_value=Path(d)), \
+                patch.object(feed, "download", return_value=b'{"version":"1.0.1"}') as download, \
+                patch.object(feed, "verified", side_effect=json.loads), patch.object(feed, "offline", return_value=False), \
+                patch.object(feed.time, "time", return_value=10000) as clock:
+            cli = Path(d) / "feed.json"
+            original = json.dumps(dict(attempt=9900, ok=True, manifest='{"version":"1.0.0"}'))
+            cli.write_text(original)
+            self.assertEqual(feed.latest()[1:], ("network", 10000))
+            clock.return_value = 13599
+            self.assertEqual(feed.latest()[1:], ("cache", 10000))
+            download.assert_called_once()
+            clock.return_value = 13600
+            download.side_effect = TimeoutError()
+            self.assertEqual(feed.latest()[1:], ("stale", 10000))
+            self.assertEqual(feed.latest()[1:], ("stale", 10000))
+            self.assertEqual(download.call_count, 2)
+            self.assertEqual(feed.latest(refresh=True, disabled=True), (None, "offline", None))
+            download.side_effect = None
+            download.return_value = b'{"version":"1.0.0"}'
+            self.assertEqual(feed.latest(refresh=True)[1:], ("stale", 10000))
+            download.return_value = b'{"version":"1.0.2"}'
+            self.assertEqual(feed.latest(refresh=True)[1:], ("network", 13600))
+            self.assertEqual(cli.read_text(), original)
+
+    def test_first_failure_has_no_success_time(self):
+        feed = bot.tools_feed
+        with tempfile.TemporaryDirectory() as d, patch.object(feed, "cache_dir", return_value=Path(d)), \
+                patch.object(feed, "download", side_effect=TimeoutError()) as download, \
+                patch.object(feed, "offline", return_value=False):
+            for _ in range(2):
+                self.assertEqual(feed.latest(), (None, "stale", None))
+            download.assert_called_once()
+
+    def test_critical_reminder_persists_and_clears(self):
+        st = {"tools_attempt": 0}
+        with patch.object(bot, "tools_check", return_value=sample(status="critical")) as check:
+            self.assertTrue(bot.tools_alerts(st, 0))
+            check.assert_called_once_with(refresh=True)
+            st = json.loads(json.dumps(st))
+            for hour in range(1, 6):
+                self.assertFalse(bot.tools_alerts(st, hour * 3600))
+            self.assertTrue(bot.tools_alerts(st, 21600))
+            check.return_value = sample(status="critical", source="stale")
+            self.assertFalse(bot.tools_alerts(st, 43200))
+            check.return_value = sample(status="critical")
+            self.assertTrue(bot.tools_alerts(st, 46800))
+            check.return_value = sample(status="current")
+            self.assertFalse(bot.tools_alerts(st, 50400))
+            self.assertNotIn("tools_critical_at", st)
+            check.return_value = sample()
+            self.assertTrue(bot.tools_alerts(st, 54000))
+            self.assertFalse(bot.tools_alerts(st, 90000))

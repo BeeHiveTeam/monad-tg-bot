@@ -17,7 +17,7 @@ KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFeU4OT74DYVBDfkjh/ZpBPNX+wHVxLcFYkGC
 FEED = "https://raw.githubusercontent.com/BeeHiveTeam/monad-tools/refs/heads/main/tools-release.json"
 MANIFEST = "tools-release.json"
 WATCHDOG = "watchdog/monad-watchdog"
-DAY = 86400
+CHECK_INTERVAL = 3600
 LIMIT = 65536
 ERRORS = (OSError, ValueError, TypeError, LookupError, OverflowError, http.client.HTTPException,
           subprocess.SubprocessError, RecursionError)
@@ -154,7 +154,7 @@ def offline():
 
 
 def latest(refresh=False, disabled=False):
-    """One automatic attempt per day, including failures. Never trust unsigned cache contents."""
+    """Cache verified data for one hour. Keep failed attempts separate from successes."""
     base = cache_dir()
     if disabled or offline():
         return None, "offline", None
@@ -165,18 +165,29 @@ def latest(refresh=False, disabled=False):
     fd = os.open(base, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        path = base / "feed.json"
+        path = base / "bot-feed.json"
         now = int(time.time())
-        old, checked = None, 0
+        old, checked = None, None
         try:
-            record = json.loads(bounded(path, LIMIT * 2))
-            checked = int(record["attempt"])
-            if record.get("manifest"):
+            # Import the CLI's last signed version as a rollback floor on first use.
+            # Never change its cache or inherit its daily refresh schedule.
+            try:
+                record = json.loads(bounded(path, LIMIT * 2))
+            except FileNotFoundError:
+                record = json.loads(bounded(base / "feed.json", LIMIT * 2))
+                refresh = True
+            require(isinstance(record, dict), "invalid cache")
+            if isinstance(record.get("manifest"), str):
                 old = verified(record["manifest"].encode())
-            if not refresh and 0 <= now - checked < DAY:
-                return old, ("cache" if record["ok"] else "stale"), checked
+            attempt = int(record["attempt"])
+            valid = old is not None and record.get("ok") is True
+            success = attempt if valid else record.get("success")
+            if old and type(success) is int and 0 <= success <= attempt <= now:
+                checked = success
+            if not refresh and 0 <= now - attempt < CHECK_INTERVAL:
+                return old, ("cache" if valid else "stale"), checked
         except ERRORS:
-            old = None
+            pass
         current = None
         raw = record["manifest"] if old else None
         try:
@@ -190,11 +201,12 @@ def latest(refresh=False, disabled=False):
         except ERRORS:
             pass
         with tempfile.NamedTemporaryFile(dir=base, delete=False) as f:
-            f.write(canonical({"attempt": now, "manifest": raw, "ok": current is not None}))
+            f.write(canonical({"attempt": now, "manifest": raw, "ok": current is not None,
+                               "success": now if current else checked}))
             f.flush()
             os.fsync(f.fileno())
         os.replace(f.name, path)
-        return (current, "network", now) if current else (old, "stale", now)
+        return (current, "network", now) if current else (old, "stale", checked)
     finally:
         os.close(fd)
 

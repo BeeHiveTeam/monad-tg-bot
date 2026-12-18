@@ -292,6 +292,23 @@ TOOLS_SETUP = {
 }
 
 
+TOOLS_TIMING = {
+    "en": ("Check for updates now", "Last successful check", "Latest check failed",
+           "Wait 30 seconds before checking again.", "Offline mode"),
+    "ru": ("Проверить обновления сейчас", "Последняя успешная проверка", "Проверка не удалась",
+           "Повторная проверка доступна через 30 секунд.", "Автономный режим"),
+    "de": ("Jetzt nach Updates suchen", "Letzte erfolgreiche Prüfung", "Prüfung fehlgeschlagen",
+           "Bitte vor der nächsten Prüfung 30 Sekunden warten.", "Offline-Modus"),
+}
+CRITICAL_REMINDER = 6 * 3600
+_last_manual_check = None
+
+
+def tools_refresh_button():
+    return {"text": "🔄 " + TOOLS_TIMING.get(_lang, TOOLS_TIMING["en"])[0],
+            "callback_data": "tools_refresh"}
+
+
 def tools_button():
     return {"text": "🧰 " + TOOLS_LABELS.get(_lang, TOOLS_LABELS["en"])[0], "callback_data": "tools"}
 
@@ -310,12 +327,20 @@ def tools_status(report):
         lines.append("⚠ " + labels[6])
     if report["watchdog"] in ("different", "unknown"):
         lines.append("⚠ " + labels[7])
+    timing = TOOLS_TIMING.get(_lang, TOOLS_TIMING["en"])
+    if report.get("source") in ("stale", "unavailable"):
+        lines.append("⚠ " + timing[2])
+    elif report.get("source") == "offline":
+        lines.append(timing[4])
+    checked = report.get("checked")
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(checked)) if checked is not None else "—"
+    lines.append(timing[1] + " · " + stamp)
     if index in (2, 3, 4):
         lines.append("https://github.com/BeeHiveTeam/monad-tools/releases/tag/v" + report["latest"])
     return "\n".join(lines)
 
 
-def tools_check():
+def tools_check(refresh=False):
     # Never execute scripts from the configured directory. Only read signed metadata and hash files.
     if not TOOLS_PATH.is_absolute():
         return None
@@ -331,17 +356,21 @@ def tools_check():
             return {"status": "missing"}
     except OSError:
         return None
-    return tools_feed.report(TOOLS_PATH, disabled=TOOLS_OFFLINE)
+    return tools_feed.report(TOOLS_PATH, refresh=refresh, disabled=TOOLS_OFFLINE)
 
 
 def tools_alerts(st, now):
-    if 0 <= now - st.get("tools_attempt", -3600) < 3600:
+    interval = tools_feed.CHECK_INTERVAL
+    if 0 <= now - st.get("tools_hourly_attempt", -interval) < interval:
         return []
-    st["tools_attempt"] = now
-    report = tools_check()
+    st["tools_hourly_attempt"] = now
+    st.pop("tools_attempt", None)
+    # A manual lookup between ticks must not postpone the scheduled network check.
+    report = tools_check(refresh=True)
     if not report:
         return []
     if report["status"] == "missing":
+        st.pop("tools_critical_at", None)
         if st.get("tools_alert") == ["missing"]:
             return []
         st["tools_alert"] = ["missing"]
@@ -353,10 +382,20 @@ def tools_alerts(st, now):
     if not problem and report["status"] in ("current", "unknown"):
         if report["status"] == "current":
             st.pop("tools_alert", None)
+            st.pop("tools_critical_at", None)
         return []
     key = [report[k] for k in ("installed", "latest", "status", "integrity", "watchdog")]
+    critical = report["status"] == "critical"
     if key == st.get("tools_alert"):
-        return []
+        if not critical or report.get("source") == "stale":
+            return []
+        elapsed = now - st.setdefault("tools_critical_at", now)
+        if 0 <= elapsed < CRITICAL_REMINDER:
+            return []
+    if critical:
+        st["tools_critical_at"] = now
+    else:
+        st.pop("tools_critical_at", None)
     st["tools_alert"] = key
     return [tools_status(report)]
 
@@ -373,6 +412,7 @@ def keyboard():
         [{"text": tr("b_node"), "callback_data": "node"}, {"text": tr("b_help"), "callback_data": "help"}],
         [{"text": tr("b_val"), "callback_data": "validator"}],
         [tools_button()],
+        [tools_refresh_button()],
         [{"text": tr("b_lang"), "callback_data": "lang"}],
     ]})
 
@@ -1361,10 +1401,17 @@ def monitor(st):
 CB_SEEN = {}  # (cid:data) -> ts последнего исполнения кнопки, для дебаунса
 
 def dispatch(cid, cmd):
-    global _lang
-    if cmd == "tools":
+    global _lang, _last_manual_check
+    if cmd in ("tools", "tools_refresh"):
+        refresh = cmd == "tools_refresh"
+        if refresh:
+            now = time.monotonic()
+            if _last_manual_check is not None and now - _last_manual_check < 30:
+                send(cid, TOOLS_TIMING.get(_lang, TOOLS_TIMING["en"])[3], kb=True)
+                return
+            _last_manual_check = now
         try:
-            message = tools_status(tools_check())
+            message = tools_status(tools_check(refresh=refresh))
         except Exception:
             message = "Monad Tools · " + TOOLS_LABELS.get(_lang, TOOLS_LABELS["en"])[5]
         send(cid, message, kb=True)
@@ -1418,6 +1465,9 @@ def handle_callback(cb):
                      % (cb.get("data"), (r or {}).get("ok"), time.time() - t0))
     if cid not in ALLOWED:
         send(cid, tr("m_unauth") % cid)
+        return
+    chat = (cb.get("message") or {}).get("chat", {})
+    if chat.get("type") == "private" and str(cb.get("from", {}).get("id", "")) != cid:
         return
     # дебаунс: та же кнопка не чаще раза в 10с — гасит спам при серии нажатий
     # и при пачке протухших колбэков после залипания доставки. Отвечаем ВСЕГДА,
